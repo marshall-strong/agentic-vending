@@ -509,6 +509,14 @@ rounded up to the next 5 cents. Off-step prices are refused, never rounded. Past
   tag at the Friday visit (free) or a midweek visit (`off_cycle: true`, $25).
 - **Owner**: dropped by Kevin Sykes (PR #46), closing issue #22, which had no assignee.
 
+
+## `find_pack_price`
+
+This lookup is available in the live agent loop. Give the SKU, store and `units_per_pack`. A successful reply gives the stored price,
+max, stock, listing URL and search cost. It may include `"warning": "likely_misread"` when a low
+price has passed a second model's check. A refusal gives a code and a fixed message. For
+`likely_misread`, try another store or plan with the price you have.
+
 ## Shared guarantees
 
 These hold for every tool, because they are in the server and the gate, not in each tool or in

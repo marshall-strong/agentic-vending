@@ -374,14 +374,16 @@ both do this.
   Kiwi, Snapple Kiwi, and Red Bull Yellow at the Original's price).
 - **A very low price needs a second look (`likely_misread`).** Compare flags a new offer below
   `price_outlier_percent` (default 70) of the cheapest other store's price for the same drink and pack.
-  It also flags prices below that share of the median for other drinks in the same catalog line and pack.
+  It also flags prices below that share of the median for other drinks in the same catalog line, drink size and pack.
   Use each other drink's cheapest fresh price once. The agent and weekly single-store re-checks use fresh
   stored prices for both comparisons. Set the percentage to 0 to turn this rule off.
   The check model re-reads the listing with one search. If it was the finder, Opus checks it when available
   as the stronger model. This replaces the routine check on that find and counts against the same
   search and spending caps. The listing and pack must match, the price must agree within 2%, and the check
   must say in stock. An unconfirmed offer stays out of both sourcing rows. The output and lookup history
-  show `likely_misread`. This check runs in `--no-store` comparisons too.
+  show `likely_misread`. If the same listing passed this check in the last 28 days, a new price within
+  `price_check_percent` of the confirmed price skips the extra search. A `--no-store` comparison
+  flags and skips the offer without a second call, so the benchmark measures one model.
 - **`--full`** ignores the dead ends, the listing re-checks and receipts first: it searches every store openly. The check still applies.
 
 ## The weekly price check

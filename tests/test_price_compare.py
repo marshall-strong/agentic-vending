@@ -12,7 +12,7 @@ import pytest
 psycopg = pytest.importorskip("psycopg")
 pytest.importorskip("anthropic")
 
-from vending import config, planner, price_search, sourcing  # noqa: E402
+from vending import alternates, config, planner, price_search, sourcing  # noqa: E402
 from tests.test_price_search import (BEFORE, LIVE, PAGES, PLAIN, SKU, URL, Client, at_store, command,  # noqa: E402,F401
                                      connect, failing, found, lookup, picked_plan, row, searched, searcher,
                                      set_row)
@@ -412,8 +412,8 @@ def test_agent_checks_against_fresh_prices_for_the_same_line_and_pack(connect):
         config.set_value(conn, "price_search_model", HAIKU, "test")
         conn.execute("update catalog_products set line = 'test-line' where sku = %s", (SKU,))
         for sku, cents in [("peer-one", 1998), ("peer-two", 2000), ("peer-three", 3500)]:
-            conn.execute("insert into catalog_products (sku, name, line, last_response)"
-                         " values (%s, %s, 'test-line', '{}')", (sku, sku))
+            conn.execute("insert into catalog_products (sku, name, line, size, last_response)"
+                         " values (%s, %s, 'test-line', '20 oz bottle', '{}')", (sku, sku))
             sourcing.set_option(conn, sourcing.Option(
                 sku=sku, rank="primary", store="Walmart", units_per_pack=12, expected_cents=cents,
                 max_cents=cents, checked_at=LIVE, checked_by="Kevin", url=None, pack_description=None), now=LIVE)
@@ -449,3 +449,98 @@ def test_compare_can_lower_the_outlier_percent(connect):
     assert len(client.sent) == 4
     with connect() as conn:
         assert row(conn).store == "Amazon"
+
+@pytest.mark.parametrize("cap,flagged", [(4, ("Amazon",)), (8, ("Amazon", "Costco"))])
+def test_stopped_compare_does_not_vouch_for_outliers(connect, monkeypatch, cap, flagged):
+    monkeypatch.setattr(price_search, "CLI_SEARCHES_PER_RUN", cap)
+    client = Client(offer("Amazon", 12, "10.10"), offer("Walmart", 12, "19.98"),
+                    offer("Costco", 24, "20.00"), offer("BJs", 24, "40.00"))
+    command(connect, client, SKU, "--pack", "12", "--compare", "--by", "Kevin", when=BEFORE)
+    with connect() as conn:
+        for store in flagged:
+            pack = 12 if store == "Amazon" else 24
+            assert price_search.confirmed_price(conn, SKU, store, pack, PAGES[store], BEFORE, lambda _: True) is None
+            audit, = conn.execute(
+                "select id, store, kind, outcome, units_per_pack, price_cents, url, stock, model, asked_min, asked_max"
+                " from price_lookups where store = %s", (store,)).fetchall()
+            assert audit[3] == "likely_misread"
+            assert not alternates.usable(audit, store, lambda _: True)
+
+
+def test_peer_prices_match_catalog_size(connect):
+    with connect() as conn:
+        conn.execute("update catalog_products set line = 'mixed' where sku = %s", (SKU,))
+        conn.execute("insert into catalog_products (sku,name,line,size,last_response)"
+                     " values ('small','Small','mixed','12 oz can','{}')")
+        sourcing.set_option(conn, sourcing.Option(
+            sku="small", rank="primary", store="Walmart", units_per_pack=12, expected_cents=1998,
+            max_cents=1998, checked_at=LIVE, checked_by="Kevin", url=None, pack_description=None), now=LIVE)
+    client = Client(offer("Amazon", 12, "10.10"),
+                    searched(model=SONNET, searches=1, report=found(price="10.10", pack=12, stock="unknown")))
+    reply, failed = lookup(searcher(connect, client), units_per_pack=12)
+    assert not failed and len(client.sent) == 1
+
+
+def test_agent_reuses_a_confirmed_low_listing(connect):
+    with connect() as conn:
+        set_row(conn, checked=LIVE - timedelta(days=8), pack=12, price=1010)
+        set_row(conn, checked=LIVE, store="Walmart", pack=12, price=1998, url=PAGES["Walmart"], rank="alternate")
+        price_search.remember(conn, sku=SKU, store="Amazon", kind="check", asked=(12, 12), outcome="found",
+                              model=SONNET, cost=Decimal(0), by="Kevin", no_store=False, at=LIVE,
+                              seen={"price": 1010, "units": 12, "stock": "in_stock", "url": URL},
+                              detail="likely_misread: confirmed")
+    client = Client(searched(searches=1, report=found(price="10.15", pack=12, stock="unknown")),
+                    searched(model=SONNET, searches=1, report=found(price="10.15", pack=12, stock="unknown")))
+    reply, failed = lookup(searcher(connect, client), units_per_pack=12)
+    assert not failed and len(client.sent) == 1
+    assert reply["warning"] == "likely_misread" and reply["stock"] == "unknown"
+    with connect() as conn:
+        assert row(conn).expected_cents == 1015 and row(conn).checked_at == LIVE
+
+
+def test_agent_outlier_refusal_has_a_next_step(connect):
+    with connect() as conn:
+        set_row(conn, checked=LIVE, store="Walmart", pack=12, price=1998, url=PAGES["Walmart"])
+    client = Client(offer("Amazon", 12, "10.10"),
+                    searched(model=SONNET, searches=1, report=found(price="10.10", pack=12, stock="unknown")))
+    reply, failed = lookup(searcher(connect, client), units_per_pack=12)
+    assert failed and "Try another store" in reply["message"]
+
+
+def test_a_failed_outlier_log_update_does_not_stop_the_lookup(connect):
+    class Connection:
+        def __enter__(self):
+            self.conn = connect()
+            self.conn.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.conn.__exit__(*args)
+
+        def __getattr__(self, name):
+            return getattr(self.conn, name)
+
+        def execute(self, query, *args):
+            if query.startswith("update price_lookups set outcome"):
+                raise psycopg.OperationalError("forced audit update failure")
+            return self.conn.execute(query, *args)
+
+    with connect() as conn:
+        set_row(conn, checked=LIVE, store="Walmart", pack=12, price=1998, url=PAGES["Walmart"])
+    client = Client(offer("Amazon", 12, "10.10"),
+                    searched(model=SONNET, searches=1, report=found(price="10.10", pack=12)))
+    s = searcher(connect, client)
+    s.connect = Connection
+    reply, failed = lookup(s, units_per_pack=12)
+    assert not failed and reply["warning"] == "likely_misread"
+    with connect() as conn:
+        assert price_search.confirmed_price(conn, SKU, "Amazon", 12, URL, LIVE, lambda m: m != SONNET) is None
+
+
+def test_benchmark_reports_the_outlier_without_checking_it(connect, capsys):
+    client = Client(offer("Amazon", 12, "10.10"), offer("Walmart", 12, "19.98"),
+                    failing("Costco"), failing("BJs"), searched(searches=1, report=found(price="10.10", pack=12)))
+    assert command(connect, client, SKU, "--pack", "12", "--compare", "--no-store",
+                   "--by", "Kevin", when=BEFORE) == 0
+    out = capsys.readouterr().out
+    assert len(client.sent) == 4 and "Amazon: likely_misread" in out and "primary: Walmart" in out
