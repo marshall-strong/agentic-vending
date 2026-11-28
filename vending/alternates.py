@@ -32,7 +32,9 @@ A line still without one gets a substitute: another drink of the plan (Kevin, 25
 if needed"), at its own fresh primary row, stored in `fill_substitutes` for the picked plan. The fill sends it as
 the line's alternate, with its own `sku` (`vending.fill.with_substitutes`). Its row must be checked within
 `--max-age`, at a store whose cutoff hasn't passed. Its max per pack is held so its packs cost at most the pick's
-most-we-pay for the line. The cheapest per unit is tried first. The planner refuses one on a pooled line, one that
+most-we-pay for the line. One drink backs at most `SUBSTITUTE_SHARE_MAX` lines: the drink backing the fewest lines
+is tried first, then the cheapest per unit, and a stored one whose drink already backs that many other lines is
+replaced. The planner refuses one on a pooled line, one that
 isn't active in the catalog and one that doesn't fit the column, so those lines are listed without one. A
 same-drink alternate always wins: the fill uses a substitute only for a line with none.
 
@@ -70,6 +72,9 @@ DEFAULT_MAX_AGE_HOURS = 24
 MOST_MAX_AGE_HOURS = 144            # under the 7 days after which the fill refuses a price as stale
 CHANGED = "changed_meanwhile"
 OVER_LIMIT = "over_limit"
+# One substitute drink backs at most this many lines: on plan #9 (28 Nov) one Amazon listing backed four, so all four
+# would go empty if it ran out.
+SUBSTITUTE_SHARE_MAX = 2
 
 
 class NoPlan(RuntimeError):
@@ -387,7 +392,8 @@ def backups(conn: psycopg.Connection, bridge: Bridge, now: datetime | None = Non
             continue
         # No same-drink backup: another drink of the plan, unless the line keeps a stored same-drink alternate.
         if had is not None:
-            why_not = _stored_problem(stored, had, since, visit, now) or _worse(current, with_sub, floor_cents)
+            why_not = (_stored_problem(stored, had, since, visit, now) or _shared(subs, rows, p.sku, had.substitute)
+                       or _worse(current, with_sub, floor_cents))
             if why_not is None:
                 subs, current = {**subs, p.sku: had}, with_sub
                 lines.append(Line(p.sku, primary, stored, stored, "kept", f"its stored substitute {had.substitute}"))
@@ -395,7 +401,16 @@ def backups(conn: psycopg.Connection, bridge: Bridge, now: datetime | None = Non
             why["stored substitute"] = f"{had.substitute}, {why_not}"
         if alt is None:
             picked_sub = None
+            candidates, skipped = [], []
             for option, most in _substitute_candidates(p, rows, pick.round, now, since, visit):
+                if shared := _shared(subs, rows, p.sku, option.sku):
+                    why[option.sku] = shared              # at the limit: never tried
+                    skipped.append(shared)
+                else:
+                    candidates.append((option, most))
+            # The drink backing the fewest other lines first; the order above (per unit, store, SKU) breaks ties.
+            candidates.sort(key=lambda c: _backs(subs, rows, p.sku, c[0].sku))
+            for option, most in candidates:
                 if option.expected_cents > most:
                     why[option.sku] = (f"{option.sku} {_usd(option.expected_cents)} a pack, above the {_usd(most)} "
                                        "the pick allows")
@@ -410,7 +425,8 @@ def backups(conn: psycopg.Connection, bridge: Bridge, now: datetime | None = Non
                 why[option.sku] = f"{option.sku}: {problem}"
             if picked_sub is not None:
                 lines.append(Line(p.sku, primary, stored, picked_sub, "substitute",
-                                  f"{picked_sub.sku} {_option(picked_sub)}, another drink of the plan",
+                                  f"{picked_sub.sku} {_option(picked_sub)}, another drink of the plan"
+                                  + (f" (not {'; '.join(skipped)})" if skipped else ""),
                                   drop_sub=had is not None and had.substitute != picked_sub.sku))
                 continue
         reasons = "; ".join(f"{store}: {text}" for store, text in why.items()) or "no other store"
@@ -437,6 +453,21 @@ def _dropped(ln: Line, alt: sourcing.Option) -> Line:
     if ln.after is None or ln.action == "none":
         return replace(ln, before=alt, after=None, action="removed", why=f"{said}. {ln.why}", drop_alt=True)
     return replace(ln, before=alt, why=f"{said}; then {ln.why}", drop_alt=True)
+
+
+def _backs(subs: dict, rows: dict, sku: str, drink: str) -> int:
+    """How many lines other than `sku` the fill would back with `drink` now: those of `subs` without a same-drink
+    alternate (the fill uses a substitute only for a line with none)."""
+    return sum(1 for line, sub in subs.items()
+               if line != sku and sub.substitute == drink and (line, "alternate") not in rows)
+
+
+def _shared(subs: dict, rows: dict, sku: str, drink: str) -> str | None:
+    """Why `drink` can't back `sku` as well, or None: it already backs `SUBSTITUTE_SHARE_MAX` other lines."""
+    n = _backs(subs, rows, sku, drink)
+    if n < SUBSTITUTE_SHARE_MAX:
+        return None
+    return f"{drink} already backs {n} other lines, the most one drink may ({SUBSTITUTE_SHARE_MAX})"
 
 
 def _stored_problem(row: sourcing.Option | None, had: fill.Substitute, since: datetime, visit: date,
