@@ -32,9 +32,9 @@ A line still without one gets a substitute: another drink of the plan (Kevin, 25
 if needed"), at its own fresh primary row, stored in `fill_substitutes` for the picked plan. The fill sends it as
 the line's alternate, with its own `sku` (`vending.fill.with_substitutes`). Its row must be checked within
 `--max-age`, at a store whose cutoff hasn't passed. Its max per pack is held so its packs cost at most the pick's
-most-we-pay for the line. One drink backs at most `SUBSTITUTE_SHARE_MAX` lines: the drink backing the fewest lines
-is tried first, then the cheapest per unit, and a stored one whose drink already backs that many other lines is
-replaced. The planner refuses one on a pooled line, one that
+most-we-pay for the line. One drink backs at most `SUBSTITUTE_SHARE_MAX` lines, counting the lines judged before
+(SKU order): the drink backing the fewest lines is tried first, then the cheapest per unit, and a stored one whose
+drink already backs that many lines is replaced. The planner refuses one on a pooled line, one that
 isn't active in the catalog and one that doesn't fit the column, so those lines are listed without one. A
 same-drink alternate always wins: the fill uses a substitute only for a line with none.
 
@@ -339,7 +339,9 @@ def backups(conn: psycopg.Connection, bridge: Bridge, now: datetime | None = Non
         rows = {k: v for k, v in rows.items() if not (k[1] == "alternate" and k[0] in dropped)}
         current = trial(gathered, pick.round, rows, subs)
     lines = []
+    judged: set[str] = set()            # lines this loop has reached: only their substitutes count against the limit
     for p in sorted(pick.round.purchases, key=lambda p: p.sku):
+        judged.add(p.sku)
         primary, alt = rows.get((p.sku, "primary")), rows.get((p.sku, "alternate"))
         if primary is None or primary.expected_cents is None:
             lines.append(Line(p.sku, primary, alt, alt, "none", "no checked primary (no row, no price, or the catalog delisted it), so no alternate can be set"))
@@ -392,7 +394,7 @@ def backups(conn: psycopg.Connection, bridge: Bridge, now: datetime | None = Non
             continue
         # No same-drink backup: another drink of the plan, unless the line keeps a stored same-drink alternate.
         if had is not None:
-            why_not = (_stored_problem(stored, had, since, visit, now) or _shared(subs, rows, p.sku, had.substitute)
+            why_not = (_stored_problem(stored, had, since, visit, now) or _shared(subs, rows, judged, p.sku, had.substitute)
                        or _worse(current, with_sub, floor_cents))
             if why_not is None:
                 subs, current = {**subs, p.sku: had}, with_sub
@@ -403,13 +405,13 @@ def backups(conn: psycopg.Connection, bridge: Bridge, now: datetime | None = Non
             picked_sub = None
             candidates, skipped = [], []
             for option, most in _substitute_candidates(p, rows, pick.round, now, since, visit):
-                if shared := _shared(subs, rows, p.sku, option.sku):
+                if shared := _shared(subs, rows, judged, p.sku, option.sku):
                     why[option.sku] = shared              # at the limit: never tried
                     skipped.append(shared)
                 else:
                     candidates.append((option, most))
             # The drink backing the fewest other lines first; the order above (per unit, store, SKU) breaks ties.
-            candidates.sort(key=lambda c: _backs(subs, rows, p.sku, c[0].sku))
+            candidates.sort(key=lambda c: _backs(subs, rows, judged, p.sku, c[0].sku))
             for option, most in candidates:
                 if option.expected_cents > most:
                     why[option.sku] = (f"{option.sku} {_usd(option.expected_cents)} a pack, above the {_usd(most)} "
@@ -455,16 +457,18 @@ def _dropped(ln: Line, alt: sourcing.Option) -> Line:
     return replace(ln, before=alt, why=f"{said}; then {ln.why}", drop_alt=True)
 
 
-def _backs(subs: dict, rows: dict, sku: str, drink: str) -> int:
-    """How many lines other than `sku` the fill would back with `drink` now: those of `subs` without a same-drink
-    alternate (the fill uses a substitute only for a line with none)."""
+def _backs(subs: dict, rows: dict, judged: set[str], sku: str, drink: str) -> int:
+    """How many lines other than `sku` back onto `drink` so far in this run: the `judged` lines of `subs` without a
+    same-drink alternate (the fill uses a substitute only for a line with none). A stored substitute of a line not yet
+    judged doesn't count: that line may keep it, lose it or get a same-drink backup, and it is held to the limit
+    when it is judged (Sol, #268)."""
     return sum(1 for line, sub in subs.items()
-               if line != sku and sub.substitute == drink and (line, "alternate") not in rows)
+               if line != sku and line in judged and sub.substitute == drink and (line, "alternate") not in rows)
 
 
-def _shared(subs: dict, rows: dict, sku: str, drink: str) -> str | None:
+def _shared(subs: dict, rows: dict, judged: set[str], sku: str, drink: str) -> str | None:
     """Why `drink` can't back `sku` as well, or None: it already backs `SUBSTITUTE_SHARE_MAX` other lines."""
-    n = _backs(subs, rows, sku, drink)
+    n = _backs(subs, rows, judged, sku, drink)
     if n < SUBSTITUTE_SHARE_MAX:
         return None
     return f"{drink} already backs {n} other lines, the most one drink may ({SUBSTITUTE_SHARE_MAX})"
