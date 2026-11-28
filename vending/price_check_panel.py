@@ -70,6 +70,7 @@ PRICED = ("found",)
 # The lookups' outcome codes (`price_search.REASONS`), in plain words.
 OUTCOME_WORDS = {
     "found": "found", "not_found": "not found", "not_carried": "not carried", "out_of_stock": "out of stock",
+    "likely_misread": "the unusually low price needs confirmation",
     "check_disagrees": "the second check didn't confirm the price", "over_max": "over the most we pay",
     "over_ceiling": "too dear to price under the ceiling", "implausible_price": "too far from our price to trust",
     "pack_mismatch": "only another pack size", "past_cutoff": "past that store's order cutoff",

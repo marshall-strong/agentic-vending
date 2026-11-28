@@ -279,12 +279,11 @@ def test_a_price_a_check_confirmed_counts_as_stored_so_it_isnt_checked_again(con
     # check confirmed $30.00. Next time a find within 5% of that needs no check.
     with connect() as conn:
         cheap(conn)
-    client = Client(offer("Amazon", 24, "27.48", model=HAIKU), searched(model=SONNET, searches=1),
-                    offer("Walmart", 12, "12.00", model=HAIKU),
+    client = Client(offer("Amazon", 24, "27.48", model=HAIKU), offer("Walmart", 12, "12.00", model=HAIKU),
+                    offer("Costco", 24, "30.00", model=HAIKU), failing("BJs"),
+                    searched(model=SONNET, searches=1),
                     at_store("Walmart", model=SONNET, searches=1, report={"pack": 12, "price": "12.00"}),
-                    offer("Costco", 24, "30.00", model=HAIKU),
-                    at_store("Costco", model=SONNET, searches=1, report={"pack": 24, "price": "30.00"}),
-                    failing("BJs"))
+                    at_store("Costco", model=SONNET, searches=1, report={"pack": 24, "price": "30.00"}))
     assert command(connect, client, SKU, "--pack", "24", "--compare", "--by", "Kevin", when=BEFORE) == 0
     assert len(client.sent) == 7
     later = BEFORE + timedelta(days=9)          # every row stale; BJs is a known dead end
@@ -301,10 +300,10 @@ def test_a_price_a_check_confirmed_counts_as_stored_so_it_isnt_checked_again(con
 def test_compare_checks_a_cheap_find_and_the_benchmark_does_not(connect, tmp_path):
     with connect() as conn:
         cheap(conn)
-    client = Client(offer("Amazon", 24, "27.48", model=HAIKU), searched(model=SONNET, searches=1),
-                    failing("Walmart"), failing("Costco"), failing("BJs"))
+    client = Client(offer("Amazon", 24, "27.48", model=HAIKU), failing("Walmart"), failing("Costco"),
+                    failing("BJs"), searched(model=SONNET, searches=1))
     assert command(connect, client, SKU, "--pack", "24", "--compare", "--by", "Kevin", when=BEFORE) == 0
-    assert [b["model"] for b in client.sent] == [HAIKU, SONNET, HAIKU, HAIKU, HAIKU]
+    assert [b["model"] for b in client.sent] == [HAIKU, HAIKU, HAIKU, HAIKU, SONNET]
     with connect() as conn:
         assert row(conn).expected_cents == 2748
     client = Client(offer("Amazon", 24, "27.48", model=HAIKU), failing("Walmart"), failing("Costco"),
@@ -317,10 +316,9 @@ def test_compare_checks_a_cheap_find_and_the_benchmark_does_not(connect, tmp_pat
 def test_compare_stores_nothing_from_a_store_whose_check_disagrees(connect, capsys):
     with connect() as conn:
         cheap(conn)
-    client = Client(offer("Amazon", 24, "20.00", model=HAIKU), searched(model=SONNET, searches=1),   # 27.48
-                    offer("Walmart", 12, "13.00", model=HAIKU),
-                    at_store("Walmart", model=SONNET, searches=1, report={"pack": 12, "price": "13.10"}),
-                    failing("Costco"), failing("BJs"))
+    client = Client(offer("Amazon", 24, "20.00", model=HAIKU), offer("Walmart", 12, "13.00", model=HAIKU),
+                    failing("Costco"), failing("BJs"), searched(model=SONNET, searches=1),   # 27.48
+                    at_store("Walmart", model=SONNET, searches=1, report={"pack": 12, "price": "13.10"}))
     assert command(connect, client, SKU, "--pack", "24", "--compare", "--by", "Kevin", when=BEFORE) == 0
     with connect() as conn:
         assert (row(conn).store, row(conn).expected_cents, row(conn, "alternate")) == ("Walmart", 1310, None)

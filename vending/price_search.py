@@ -140,6 +140,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from fractions import Fraction
+from statistics import median
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -189,7 +190,7 @@ assert set(STORE_ORDER) == planner.STORES
 # no listing, no product page, another pack, out of stock, a price we can't use there.
 FALLBACK_ON = frozenset({"not_searched", "no_report", "not_found", "unsourced_url", "off_store_source",
                          "not_a_product_page", "bad_report", "pack_mismatch", "out_of_stock", "implausible_price",
-                         "over_ceiling", "not_carried", "check_disagrees"})
+                         "over_ceiling", "not_carried", "check_disagrees", "likely_misread"})
 
 # The price memory (Kevin, 23 Nov: weekly checks are essential spend, so make them cheap). Every lookup is a row in
 # `price_lookups` (migration 032, `remember`).
@@ -197,6 +198,8 @@ DEFAULT_DEAD_END_DAYS = 21          # a store with no listing for a drink is ski
 LISTING_SEARCHES = 1                # `max_uses` to re-check a listing we already have a link for
 DEFAULT_CHECK_MODEL = "claude-sonnet-5-5"       # checks a cheaper model's find (`price_check_model`)
 DEFAULT_CHECK_PERCENT = 5           # a find within this of the stored price needs no check (`price_check_percent`)
+DEFAULT_OUTLIER_PERCENT = 70
+STRONGER_CHECK_MODEL = "claude-opus-5-5"
 CHECK_AGREE_PERCENT = 2             # the check stores its price only within this of the find
 CHECK_SEARCHES = 1                  # `max_uses` for the check: it names the listing
 CONFIRMED_FOR = timedelta(days=28)  # a price a check (or the check model itself) found counts as stored this long
@@ -238,6 +241,7 @@ REASONS = {
     "pack_mismatch": "The listing found is for a pack size that wasn't asked for. Nothing was stored.",
     "out_of_stock": "The store's page says that pack is out of stock. Nothing was stored; try another store, or "
                     "plan without the drink.",
+    "likely_misread": "This price looks too low to trust. Try another store or plan with the price you have.",
     "implausible_price": "The price found is too far from the price we already have for this drink to trust. "
                          "Nothing was stored; plan with the price you have, or a person checks it.",
     "over_max": "The price found is above the row's max. Nothing was stored; a person decides whether to raise "
@@ -430,42 +434,48 @@ class Memory:
     dead_end_days: int
     check_model: str
     check_percent: int
+    outlier_percent: int
 
     @classmethod
     def read(cls, conn: psycopg.Connection) -> Memory:
         model = config.get_value(conn, "price_check_model", None)
         return cls(_setting(conn, "price_dead_end_days", DEFAULT_DEAD_END_DAYS, 365),
                    model.strip() if isinstance(model, str) and model.strip() else DEFAULT_CHECK_MODEL,
-                   _setting(conn, "price_check_percent", DEFAULT_CHECK_PERCENT, 100))
+                   _setting(conn, "price_check_percent", DEFAULT_CHECK_PERCENT, 100),
+                   _setting(conn, "price_outlier_percent", DEFAULT_OUTLIER_PERCENT, 100))
 
 
 def remember(conn: psycopg.Connection, *, sku: str, store: str, kind: str, asked: tuple[int, int], outcome: str,
              model: str, cost: Decimal, by: str, no_store: bool, at: datetime, seen: dict | None = None,
-             searches: Any = None, detail: str | None = None, model_call_id: int | None = None) -> None:
+             searches: Any = None, detail: str | None = None, model_call_id: int | None = None) -> int:
     """Log one lookup in `price_lookups`: what was asked, what the store's page showed (`seen`, as far as the report
     got), the outcome, the model and the cost."""
     seen = seen or {}
-    conn.execute(
+    return conn.execute(
         "insert into price_lookups (at, sku, store, kind, asked_min, asked_max, units_per_pack, price_cents, url,"
         " stock, outcome, model, cost_usd, searches, no_store, by, detail, model_call_id)"
-        " values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        " values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) returning id",
         (at, sku, store, kind, asked[0], asked[1], seen.get("units"), seen.get("price"), seen.get("url"),
          seen.get("stock"), outcome, model, cost, searches if isinstance(searches, int) else None, no_store, by,
-         (detail or "")[:500] or None, model_call_id))
+         (detail or "")[:500] or None, model_call_id)).fetchone()[0]
 
 
 def confirmed_price(conn: psycopg.Connection, sku: str, store: str, units: int, url: str | None, now: datetime,
-                    trusted: Callable[[str], bool]) -> int | None:
+                    trusted: Callable[[str], bool], *, outlier_only: bool = False,
+                    before_id: int | None = None) -> int | None:
     """The newest price for this drink, store and pack (for Amazon, the same listing) that a lookup log row vouches
     for, from the last `CONFIRMED_FOR`: a check that agreed, or a find by a model `trusted` says needs no check. So
     what each check learns is kept, even for a store whose price lost the comparison and has no sourcing row. A
     cheaper model's unchecked find never counts."""
+    check_filter = (" and kind = 'check' and detail = 'likely_misread: confirmed' and not no_store"
+                    if outlier_only else "")
     rows = conn.execute(
         "select price_cents, url, model from price_lookups where sku = %s and store = %s and units_per_pack = %s"
-        " and outcome = 'found' and price_cents is not null and at > %s and at <= %s order by at desc, id desc"
-        " limit 50", (sku, store, units, now - CONFIRMED_FOR, now)).fetchall()
+        " and outcome = 'found' and price_cents is not null and at > %s and at <= %s"
+        + check_filter + " and id < coalesce(%s, 9223372036854775807) order by at desc, id desc"
+        " limit 50", (sku, store, units, now - CONFIRMED_FOR, now, before_id)).fetchall()
     for price, link, model in rows:
-        if trusted(model) and (store != planner.AMAZON or same_listing(store, link, url)):
+        if trusted(model) and ((not outlier_only and store != planner.AMAZON) or same_listing(store, link, url)):
             return price
     return None
 
@@ -492,7 +502,8 @@ def dead_ends(conn: psycopg.Connection, sku: str, asked: tuple[int, int], now: d
         " where n.sku = %s and n.kind = 'search' and n.outcome = 'not_found'"
         " and n.asked_min <= %s and n.asked_max >= %s and n.at > %s"
         " and not exists (select 1 from price_lookups f where f.sku = n.sku and f.store = n.store"
-        "                 and f.outcome = 'found' and f.id > n.id"
+        "                 and (f.outcome = 'found' or (f.outcome = 'likely_misread' and f.kind <> 'check'))"
+        "                 and f.id > n.id"
         "                 and f.units_per_pack between n.asked_min and n.asked_max)"
         " group by n.store", (sku, asked[0], asked[1], now - timedelta(days=days))).fetchall()
     return dict(rows)
@@ -654,6 +665,7 @@ class Comparison:
                            "units_per_pack": r.get("units_per_pack"), "per_unit": r.get("per_unit"),
                            "stock": r.get("stock"), "url": r.get("url"), "pack_description": r.get("pack_description"),
                            "source": r.get("source"), "checked": r.get("checked"),
+                           **({"warning": r["warning"]} if "warning" in r else {}),
                            "cost_usd": f"{o.cost_usd:.4f}"})
         return {"sku": self.drink.sku, "units": self.drink.units, "smallest_pack": self.drink.smallest_pack,
                 "plan_pack": self.drink.pack, "code": self.code, "cost_usd": f"{self.cost_usd:.4f}", "stores": stores,
@@ -750,6 +762,7 @@ class PriceSearch:
                         and not (o.rank == "alternate" and stale_head):
                     raise _Stop("fresh_price", f"{o.rank} checked {sourcing.day(o.checked_at)}: {sourcing.describe(o)}")
             memory = Memory.read(conn)
+            peers = self._peer_prices(conn, sku, now) if memory.outlier_percent else {}
             dead = None if self.full else dead_ends(conn, sku, (wanted, wanted), now, memory.dead_end_days).get(store)
             if dead is not None:
                 raise _Stop("not_carried", f"no listing found {sourcing.day(dead)}",
@@ -758,7 +771,12 @@ class PriceSearch:
         known = None if self.full else next(
             (o for o in before.values() if o.store == store and o.units_per_pack == wanted and o.url), None)
         found = self._find_at(sku, store, product, model, {wanted}, f"a pack of {wanted}", limit, budget, known)
-        found = self._verified(sku, store, product, model, found, before, memory, limit, budget)
+        other_prices = [_per_unit(o) for o in before.values()
+                        if o.store != store and o.units_per_pack == wanted and o.stock != "out_of_stock"
+                        and self.fresh(o, now)]
+        outlier = self._outlier(found, other_prices, peers, memory)
+        self._finish_find(found, outlier)
+        found = self._verified(sku, store, product, model, found, before, memory, limit, budget, outlier=outlier)
         return self._record(arguments, sku, store, found, before, found["cost"], found["billed"])
 
     def _find_at(self, sku: str, store: str, product: tuple, model: str, packs: Any, asked: str, limit: int,
@@ -777,28 +795,95 @@ class PriceSearch:
                           f"re-checking the listing: {stop.code}: {stop.detail}; searching the store instead")
         return self._search(sku, store, product, model, packs, asked, limit, budget)
 
+    def _peer_prices(self, conn: psycopg.Connection, sku: str, now: datetime) -> dict[int, Fraction]:
+        """Median of the cheapest fresh price per other drink of the same line and size, for each pack."""
+        peers = conn.execute(
+            "select sku from catalog_products where sku <> %s and delisted_at is null"
+            " and (line, size) = (select nullif(line, ''), nullif(size, '') from catalog_products where sku = %s)",
+            (sku, sku)).fetchall()
+        cheapest: dict[int, dict[str, Fraction]] = {}
+        for option in sourcing.options_for(conn, [peer[0] for peer in peers]):
+            if option.stock != "out_of_stock" and self.fresh(option, now):
+                prices = cheapest.setdefault(option.units_per_pack, {})
+                price = _per_unit(option)
+                prices[option.sku] = min(prices.get(option.sku, price), price)
+        return {pack: median(prices.values()) for pack, prices in cheapest.items()}
+
+    @staticmethod
+    def _outlier(found: dict, other_prices: list[Fraction], peers: dict[int, Fraction], memory: Memory) -> bool:
+        price = Fraction(found["price"], found["units"])
+        # Falling below either reference is enough. A missing reference supplies no threshold.
+        reference = max(min(other_prices, default=0), peers.get(found["units"], 0))
+        return price * 100 < memory.outlier_percent * reference
+
+    def _check_outlier(self, sku: str, store: str, product: tuple, model: str, found: dict,
+                       memory: Memory, limit: int, budget: Budget | None) -> dict:
+        stored = self._prior_price(sku, store, found, memory, outlier_only=True)
+        if stored is not None and abs(found["price"] - stored) * 100 <= memory.check_percent * stored:
+            return {**found, "warning": "likely_misread"}
+        check = memory.check_model
+        try:
+            if check == model:
+                check = STRONGER_CHECK_MODEL
+                if check not in self.harness.prices.models or not self._needs_check(model, check):
+                    raise _Stop("likely_misread", "no stronger check model is available")
+            checked = self._search(sku, store, product, check, {found["units"]},
+                                   f"the pack of {found['units']} on that listing with its current stock status",
+                                   limit, budget, kind="check", uses=CHECK_SEARCHES, link=found["url"],
+                                   against=found, outlier=True)
+        except _Stop as stop:
+            if stop.code in STOP_RUN:
+                stop.reply["warning"] = "likely_misread"
+                raise
+            raise _Stop("likely_misread", stop.detail) from None
+        billed = found["billed"]
+        if billed is not None and checked["billed"] is not None:
+            billed += checked["billed"]
+        return {**found, "price": checked["price"], "stock": checked["stock"], "checked_with": check,
+                "cost": found["cost"] + checked["cost"], "billed": billed, "warning": "likely_misread"}
+
+    def _finish_find(self, found: dict, outlier: bool) -> None:
+        """Publish the audit outcome after comparison. A failed update leaves the price untrusted."""
+        if found["lookup_id"] is None:
+            return
+        outcome = "likely_misread" if outlier else "found"
+        try:
+            with self.connect() as conn:
+                conn.execute("update price_lookups set outcome = %s where id = %s", (outcome, found["lookup_id"]))
+        except psycopg.Error as error:
+            logger.error("couldn't set the outcome of price lookup %s: %s", found["lookup_id"], error)
+
+    def _prior_price(self, sku: str, store: str, found: dict, memory: Memory, *,
+                     outlier_only: bool = False) -> int | None:
+        try:
+            with self.connect() as conn:
+                return confirmed_price(conn, sku, store, found["units"], found["url"], self._now(conn),
+                                       lambda m: outlier_only or not self._needs_check(m, memory.check_model),
+                                       outlier_only=outlier_only, before_id=found["lookup_id"])
+        except psycopg.Error as error:
+            logger.error("couldn't read the confirmed prices of %s at %s: %s", sku, store, error)
+            return None
+
     def _needs_check(self, model: str, check: str) -> bool:
         """`needs_check` on the harness's price table."""
         return needs_check(self.harness.prices, model, check)
 
     def _verified(self, sku: str, store: str, product: tuple, model: str, found: dict,
-                  rows: dict[str, sourcing.Option], memory: Memory, limit: int, budget: Budget | None) -> dict:
+                  rows: dict[str, sourcing.Option], memory: Memory, limit: int, budget: Budget | None,
+                  *, outlier: bool = False) -> dict:
         """A cheaper model's find, checked by `memory.check_model` before it is stored (Kevin, 23 Nov: Haiku
         misread a few prices in the benchmark). No check when the find is within `memory.check_percent` of the
         stored price for that drink, store and pack (`_match`; with no row, the newest `confirmed_price` in the
         lookup log), or when it is far enough off that storing will refuse it anyway (`PLAUSIBLE`). Otherwise one check lookup of that listing and pack: the find is stored, at the
         check's price, only if the two agree within `CHECK_AGREE_PERCENT`; else `check_disagrees`."""
+        if outlier:
+            return self._check_outlier(sku, store, product, model, found, memory, limit, budget)
         if self.bench or not self._needs_check(model, memory.check_model):
             return found
         match = _match(rows.values(), store, found)
         stored = match.expected_cents if match is not None else None
         if stored is None:
-            try:
-                with self.connect() as conn:
-                    stored = confirmed_price(conn, sku, store, found["units"], found["url"], self._now(conn),
-                                             lambda m: not self._needs_check(m, memory.check_model))
-            except psycopg.Error as error:      # no memory to read: the find gets its check
-                logger.error("couldn't read the confirmed prices of %s at %s: %s", sku, store, error)
+            stored = self._prior_price(sku, store, found, memory)
         if stored is not None and abs(found["price"] - stored) * 100 <= memory.check_percent * stored:
             return found
         known = next((o for o in (match, rows.get("primary"), rows.get("alternate"))
@@ -836,11 +921,11 @@ class PriceSearch:
 
     def _search(self, sku: str, store: str, product: tuple, model: str, packs: Any, asked: str, limit: int,
                 budget: Budget | None, *, kind: str = "search", uses: int = SEARCHES_PER_LOOKUP,
-                link: str | None = None, against: dict | None = None) -> dict:
+                link: str | None = None, against: dict | None = None, outlier: bool = False) -> dict:
         """One search request at `store` for a pack in `packs`, checked (`_checked`): the fields to store, plus
         `cost` (the harness's settled cost) and `billed` (searches billed). Every request that went out is logged in
         `price_lookups` (`remember`), with its `kind`: `search`, `listing` (a re-check of `link`) or `check` (a
-        check of `against`, a cheaper model's find: any answer that doesn't agree is `check_disagrees`)."""
+        check of `against`). An outlier check also requires in-stock status and logs `likely_misread` on refusal."""
         left = limit - self.searches
         if left <= 0:
             raise _Stop("search_cap", f"this run has tried {self.searches} of {limit} searches")
@@ -852,17 +937,22 @@ class PriceSearch:
             found = self._ask(sku, store, product, model, packs, asked, uses, budget, link, sent, seen)
             if against is not None:
                 self._agrees(store, found, against)
+            if outlier and found["stock"] != "in_stock":
+                raise _Stop("likely_misread", "the check did not confirm in-stock status")
         except _Stop as stop:
             if not sent:
                 raise
             if kind == "check" and stop.code not in STOP_RUN:
-                stop = _Stop("check_disagrees", f"the check found {stop.code}: {stop.detail}")
+                code = "likely_misread" if outlier else "check_disagrees"
+                stop = _Stop(code, f"the check found {stop.code}: {stop.detail}")
             self._remember(sku, store, kind, packs, stop.code, model, self.harness.spent - before, seen,
                            sent.get("billed"), stop.detail, sent.get("call_id"))
             raise stop from None
-        self._remember(sku, store, kind, packs, "found", model, self.harness.spent - before, seen, found["billed"],
-                       None, sent.get("call_id"))
-        return found
+        outcome = "found" if against is not None else "pending_comparison"
+        lookup_id = self._remember(sku, store, kind, packs, outcome, model, self.harness.spent - before, seen,
+                                   found["billed"], "likely_misread: confirmed" if outlier else None,
+                                   sent.get("call_id"))
+        return {**found, "lookup_id": lookup_id}
 
     def _agrees(self, store: str, checked: dict, found: dict) -> None:
         """The check's answer is the same listing and pack, at a price within `CHECK_AGREE_PERCENT` of the find."""
@@ -873,15 +963,16 @@ class PriceSearch:
                                            f"{checked['units']} at {checked['url']}")
 
     def _remember(self, sku: str, store: str, kind: str, packs: Any, outcome: str, model: str, cost: Decimal,
-                  seen: dict, billed: Any, detail: str | None, model_call_id: int | None = None) -> None:
+                  seen: dict, billed: Any, detail: str | None, model_call_id: int | None = None) -> int | None:
         """`remember`, on its own connection. A log that can't be written never stops the lookup: it is logged."""
         try:
             with self.connect() as conn:
-                remember(conn, sku=sku, store=store, kind=kind, asked=(min(packs), max(packs)), outcome=outcome,
-                         model=model, cost=cost, by=self.person or AGENT_BY, no_store=self.bench,
-                         at=self._now(conn), seen=seen, searches=billed, detail=detail, model_call_id=model_call_id)
+                return remember(conn, sku=sku, store=store, kind=kind, asked=(min(packs), max(packs)), outcome=outcome,
+                                model=model, cost=cost, by=self.person or AGENT_BY, no_store=self.bench,
+                                at=self._now(conn), seen=seen, searches=billed, detail=detail, model_call_id=model_call_id)
         except psycopg.Error as error:
             logger.error("couldn't log the %s lookup of %s at %s (%s): %s", kind, sku, store, outcome, error)
+            return None
 
     def _ask(self, sku: str, store: str, product: tuple, model: str, packs: Any, asked: str, uses: int,
              budget: Budget | None, link: str | None, sent: dict, seen: dict) -> dict:
@@ -1074,7 +1165,8 @@ class PriceSearch:
                 "units_per_pack": found["units"], "price": f"{found['price'] / 100:.2f}",
                 "max": f"{outcome['max'] / 100:.2f}", "stock": found["stock"], "url": found["url"],
                 "seen_at": outcome["at"].isoformat(), "searches": billed, "cost_usd": f"{cost:.4f}",
-                "message": "Stored as a checked price."}
+                "message": "Stored as a checked price.",
+                **({"warning": found["warning"]} if "warning" in found else {})}
 
     # --- Comparing every store (people's runs only) ---------------------------------------------------------
 
@@ -1089,7 +1181,7 @@ class PriceSearch:
         Ties go to in-stock, then `STORE_ORDER`.
 
         `store=False` (the benchmark, `--no-store`): every store is searched, whatever the table or the cutoffs
-        hold, the winner is worked out from the searches alone, and nothing is written."""
+        hold. The benchmark flags outliers without checking them again and writes no sourcing rows."""
         if self.person is None:
             raise ValueError("comparing every store is for people's runs: the agent's tool prices one store a call")
         arguments = {"sku": drink.sku, "compare": True, "units": drink.units, "store": store, **self._who()}
@@ -1107,6 +1199,7 @@ class PriceSearch:
                 before = {o.rank: o for o in sourcing.options_for(conn, [drink.sku])}
                 limit, budget = self._limits(conn)
                 memory = Memory.read(conn)
+                peers = self._peer_prices(conn, drink.sku, now) if memory.outlier_percent else {}
                 dead = {} if self.full or not store else dead_ends(
                     conn, drink.sku, (lowest, planner.MAX_UNITS_PER_PACK), now, memory.dead_end_days)
                 try:
@@ -1123,7 +1216,10 @@ class PriceSearch:
         kept = [Candidate.from_row(o) for o in before.values()
                 if store and self.fresh(o, now) and planner.pack_usable(o.units_per_pack, drink.units)]
         comparison = Comparison(drink, [], model=model, visit=visit)
-        candidates = [c for c in kept if c.store not in late]
+        # Gather same-pack references before spending a second call on any find.
+        pending: dict[str, tuple[dict, Candidate]] = {}
+        references = [(c.store, c.units, c.per_unit) for c in kept if c.stock != "out_of_stock"]
+        finds: dict[str, dict] = {}
         for at in STORE_ORDER:
             if store and at in late:
                 comparison.outcomes.append(Outcome(at, "past_cutoff", {"refused": "past_cutoff",
@@ -1145,11 +1241,9 @@ class PriceSearch:
             before_cost = self.harness.spent
             try:
                 found = self._find_at(drink.sku, at, product, model, packs, asked, limit, budget, known)
+                finds[at] = found
+                references.append((at, found["units"], Fraction(found["price"], found["units"])))
                 candidate = self._candidate(drink.sku, at, found, before, tax, ceiling)
-                if store:
-                    checked_find = self._verified(drink.sku, at, product, model, found, before, memory, limit, budget)
-                    if checked_find is not found:     # stored at the check's price, so its own checks again
-                        candidate = self._candidate(drink.sku, at, checked_find, before, tax, ceiling)
             except _Stop as stop:
                 self._log({**arguments, "store": at}, "refused", f"{stop.code}: {stop.detail}")
                 comparison.outcomes.append(Outcome(at, stop.code, {"refused": stop.code,
@@ -1157,9 +1251,52 @@ class PriceSearch:
                                                    self.harness.spent - before_cost))
                 if stop.code in STOP_RUN:
                     comparison.code, comparison.stopped = stop.code, True
-                    return comparison
+                    break
                 continue
             comparison.outcomes.append(Outcome(at, None, candidate.reply(), self.harness.spent - before_cost))
+            pending[at] = found, candidate
+        outliers = set()
+        for at, found in finds.items():
+            other_prices = [price for shop, pack, price in references if shop != at and pack == found["units"]]
+            outlier = self._outlier(found, other_prices, peers, memory)
+            self._finish_find(found, outlier)
+            if outlier:
+                outliers.add(at)
+        for index, outcome in enumerate(comparison.outcomes):
+            if outcome.ok and outcome.store in outliers:
+                comparison.outcomes[index] = replace(
+                    outcome, code="likely_misread", reply={**outcome.reply, "refused": "likely_misread"})
+        if comparison.stopped:
+            return comparison
+        candidates = [c for c in kept if c.store not in late and c.stock != "out_of_stock"]
+        for index, outcome in enumerate(comparison.outcomes):
+            at = outcome.store
+            if at not in pending:
+                continue
+            found, candidate = pending[at]
+            outlier = at in outliers
+            if outlier and not store:
+                continue
+            before_cost = self.harness.spent
+            try:
+                if store:
+                    checked = self._verified(drink.sku, at, product, model, found, before, memory, limit, budget,
+                                             outlier=outlier)
+                    if checked is not found:
+                        candidate = self._candidate(drink.sku, at, checked, before, tax, ceiling)
+            except _Stop as stop:
+                self._log({**arguments, "store": at}, "refused", f"{stop.code}: {stop.detail}")
+                comparison.outcomes[index] = Outcome(
+                    at, stop.code, {"refused": stop.code, "message": REASONS[stop.code], **stop.reply},
+                    outcome.cost_usd + self.harness.spent - before_cost)
+                if stop.code in STOP_RUN:
+                    comparison.code, comparison.stopped = stop.code, True
+                    return comparison
+                continue
+            reply = candidate.reply()
+            if outlier:
+                reply["warning"] = "likely_misread"
+            comparison.outcomes[index] = Outcome(at, None, reply, outcome.cost_usd + self.harness.spent - before_cost)
             if at not in late:
                 candidates.append(candidate)
         ranked = sorted(candidates, key=lambda c: (c.per_unit, c.stock != "in_stock", STORE_ORDER.index(c.store)))
@@ -1383,8 +1520,10 @@ def _line(sku: str, units: int, out: Outcome) -> str:
     if out.ok:
         r = out.reply
         return (f"  {sku}: price from {out.store}: {r['recorded']}, ${r['price']} for {r['units_per_pack']} "
-                f"(max ${r['max']}), {r['stock'].replace('_', ' ')}, {r['url']} (${out.cost_usd:.4f})")
-    return f"  {sku} {units} a pack at {out.store}: {out.code}: {REASONS[out.code]} (${out.cost_usd:.4f})"
+                f"(max ${r['max']}), {r['stock'].replace('_', ' ')}, {r['url']} (${out.cost_usd:.4f})"
+                + (" [likely_misread: confirmed]" if r.get("warning") else ""))
+    warning = " [likely_misread]" if out.reply.get("warning") else ""
+    return f"  {sku} {units} a pack at {out.store}: {out.code}: {REASONS[out.code]} (${out.cost_usd:.4f}){warning}"
 
 
 def _compared(c: Comparison, stored: bool) -> list[str]:
@@ -1398,11 +1537,12 @@ def _compared(c: Comparison, stored: bool) -> list[str]:
             where = (f"kept from the table, checked {r['checked_at'][:10]} by {r['checked_by']}, no search"
                      if r.get("from_table") else f"{r['url']} (${o.cost_usd:.4f})")
             lines.append(f"    {o.store}: ${r['price']} for {r['units_per_pack']} (${r['per_unit']} a unit), "
-                         f"{stock}, {where}")
+                         f"{stock}, {where}" + (" [likely_misread: confirmed]" if r.get("warning") else ""))
         elif o.code == "not_carried":
             lines.append(f"    {o.store}: skipped: not carried, checked {r['checked']}, no search")
         else:
-            lines.append(f"    {o.store}: {o.code}: {REASONS[o.code]} (${o.cost_usd:.4f})")
+            warning = " [likely_misread]" if r.get("warning") else ""
+            lines.append(f"    {o.store}: {o.code}: {REASONS[o.code]} (${o.cost_usd:.4f}){warning}")
     for rank, pick in (("primary", c.primary), ("alternate", c.alternate)):
         if pick is not None:
             lines.append(f"    {rank}: {pick.store}, ${pick.price / 100:.2f} for {pick.units} "
