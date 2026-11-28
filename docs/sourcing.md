@@ -319,9 +319,10 @@ python -m vending.alternates --write --by NAME     # store them
   fill's most-we-pay is removed first (logged as `sourcing.remove`), then every line is judged. On 27 Nov plan #9's
   stored 24-pack alternate for an 8-pack line put the fill at $419.60, so the fill and this step were both refused.
 - **A substitute** when no other store fits: another drink of the plan (Kevin, 25 Nov: "double stock two slots if
-  needed"), at its own primary row checked within `--max-age`, at a store whose cutoff hasn't passed. Cheapest per
-  unit first. One drink backs at most 2 lines (`SUBSTITUTE_SHARE_MAX`): the drink backing the fewest lines is tried
-  first, and a stored one whose drink already backs 2 other lines is replaced (plan #9 had one listing behind 4). Its max per pack keeps its packs within the pick's most-we-pay for the line. Stored in
+  needed"), at its own primary row checked within `--max-age`, at a store whose cutoff hasn't passed. One drink backs
+  at most 2 lines (`SUBSTITUTE_SHARE_MAX`; plan #9 had one listing behind 4): the drink backing the fewest lines
+  first, then the cheapest per unit, and a stored one whose drink already backs 2 other lines is replaced. Its max
+  per pack keeps its packs within the pick's most-we-pay for the line. Stored in
   `fill_substitutes` for the picked plan; the fill sends it as the alternate with its own `sku`
   ([`plan-page.md`](plan-page.md)). Not on a pooled line: those are listed. A same-drink alternate always wins,
   and replaces a stored substitute. A stored one is kept only while its price is fresh, its store's cutoff hasn't
