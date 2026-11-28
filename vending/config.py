@@ -205,6 +205,8 @@ KNOWN: dict[str, Setting] = {
     "price_check_percent": Setting("a cheaper model's find this many percent or less from the stored price for that "
                                    "drink, store and pack is stored without a check (default 5)",
                                    lambda v: _whole(v, 0, 100, "percent")),
+    "price_outlier_percent": Setting("check prices below this percentage of a comparable price (default 70, "
+                                     "0 turns this check off)", lambda v: _whole(v, 0, 100, "percent")),
     "price_check_mode": Setting("what the worker's weekly price check does: off, dry-run (lists what it would look "
                                 "up, spends nothing) or live; the lower of this and the container's "
                                 "PRICE_CHECK_MODE wins (default off)", _schedule_mode),

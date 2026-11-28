@@ -366,9 +366,20 @@ both do this.
   that store (`check_disagrees`). With no row for that store and pack, the stored price is the newest one a
   check confirmed (or the check model found) in the last 28 days (`confirmed_price`), so a store whose price lost
   the comparison isn't checked again every week. A cheap model's unchecked find never counts. A find so far off
-  that it would be refused anyway (`implausible_price`) isn't checked. Nothing is checked in a `--no-store` run. Why: in the 23 Nov benchmark Haiku priced 19
+  that it would be refused anyway (`implausible_price`) isn't checked. A `--no-store` run skips this
+  routine check. In the 23 Nov benchmark Haiku priced 19
   of 20 drinks for $1.69 against Sonnet's 16 for $4.86, but misread a few prices (Celsius Arctic, Celsius
   Kiwi, Snapple Kiwi, and Red Bull Yellow at the Original's price).
+- **A very low price needs a second look (`likely_misread`).** Compare flags a new offer below
+  `price_outlier_percent` (default 70) of the cheapest other store's price for the same drink and pack.
+  It also flags prices below that share of the median for other drinks in the same catalog line and pack.
+  Use each other drink's cheapest fresh price once. The agent and weekly single-store re-checks use fresh
+  stored prices for both comparisons. Set the percentage to 0 to turn this rule off.
+  The check model re-reads the listing with one search. If it was the finder, Opus checks it when available
+  as the stronger model. This replaces the routine check on that find and counts against the same
+  search and spending caps. The listing and pack must match, the price must agree within 2%, and the check
+  must say in stock. An unconfirmed offer stays out of both sourcing rows. The output and lookup history
+  show `likely_misread`. This check runs in `--no-store` comparisons too.
 - **`--full`** ignores the dead ends, the listing re-checks and receipts first: it searches every store openly. The check still applies.
 
 ## The weekly price check

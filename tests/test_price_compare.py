@@ -379,3 +379,73 @@ def test_amazons_regional_hosts_are_its_own_site_and_stored_as_www(connect, host
 def test_other_hosts_are_still_off_the_store(page):
     store = "Walmart" if "walmart" in page else "Amazon"
     assert not price_search.on_store(page, store)
+
+@pytest.mark.parametrize("pack,price,stock,confirmed", [
+    (12, "10.10", "unknown", False),
+    (12, "10.10", "out_of_stock", False),
+    (24, "10.10", "in_stock", False),
+    (12, "19.98", "in_stock", False),
+    (12, "10.10", "in_stock", True),
+])
+def test_compare_checks_a_low_same_pack_price_before_ranking(connect, capsys, pack, price, stock, confirmed):
+    client = Client(offer("Amazon", 12, "10.10", stock="unknown", model=SONNET),
+                    offer("Walmart", 12, "19.98", model=SONNET), failing("Costco"), failing("BJs"),
+                    searched(searches=1, report=found(price=price, pack=pack, stock=stock)))
+    assert command(connect, client, SKU, "--pack", "12", "--compare", "--model", SONNET,
+                   "--by", "Kevin", when=BEFORE) == 0
+    assert len(client.sent) == 5
+    assert client.sent[-1]["model"] == "claude-opus-5-5"
+    assert client.sent[-1]["tools"][0]["max_uses"] == 1
+    assert "likely_misread" in capsys.readouterr().out
+    with connect() as conn:
+        assert row(conn).store == ("Amazon" if confirmed else "Walmart")
+        if not confirmed:
+            assert row(conn, "alternate") is None
+        audit = conn.execute("select outcome from price_lookups where store = 'Amazon' order by id").fetchall()
+        assert audit == [("likely_misread",), ("found" if confirmed else "likely_misread",)]
+        assert price_search.confirmed_price(conn, SKU, "Amazon", 12, URL, BEFORE, lambda _: True) == (
+            1010 if confirmed else None)
+
+
+def test_agent_checks_against_fresh_prices_for_the_same_line_and_pack(connect):
+    with connect() as conn:
+        config.set_value(conn, "price_search_model", HAIKU, "test")
+        conn.execute("update catalog_products set line = 'test-line' where sku = %s", (SKU,))
+        for sku, cents in [("peer-one", 1998), ("peer-two", 2000), ("peer-three", 3500)]:
+            conn.execute("insert into catalog_products (sku, name, line, last_response)"
+                         " values (%s, %s, 'test-line', '{}')", (sku, sku))
+            sourcing.set_option(conn, sourcing.Option(
+                sku=sku, rank="primary", store="Walmart", units_per_pack=12, expected_cents=cents,
+                max_cents=cents, checked_at=LIVE, checked_by="Kevin", url=None, pack_description=None), now=LIVE)
+    client = Client(offer("Amazon", 12, "11.47", stock="unknown", model=HAIKU),
+                    searched(model=SONNET, searches=1, report=found(price="11.47", pack=12, stock="unknown")))
+    reply, failed = lookup(searcher(connect, client), units_per_pack=12)
+    assert failed and reply["refused"] == "likely_misread"
+    assert len(client.sent) == 2 and client.sent[-1]["model"] == SONNET
+    with connect() as conn:
+        assert row(conn) is None
+
+
+def test_agent_outlier_check_respects_the_search_cap(connect):
+    with connect() as conn:
+        set_row(conn, checked=LIVE, store="Walmart", pack=12, price=1998, url=PAGES["Walmart"])
+        config.set_value(conn, "price_search_searches_per_run", 2, "test")
+    client = Client(offer("Amazon", 12, "10.10"))
+    s = searcher(connect, client)
+    reply, failed = lookup(s, units_per_pack=12)
+    assert failed and reply["refused"] == "search_cap"
+    assert reply["warning"] == "likely_misread"
+    assert len(client.sent) == 1 and s.searches == 2
+    with connect() as conn:
+        assert row(conn).store == "Walmart" and row(conn, "alternate") is None
+        assert conn.execute("select outcome from price_lookups").fetchall() == [("likely_misread",)]
+
+
+def test_compare_can_lower_the_outlier_percent(connect):
+    with connect() as conn:
+        config.set_value(conn, "price_outlier_percent", 50, "test")
+    client = Client(offer("Amazon", 12, "10.10"), offer("Walmart", 12, "19.98"), failing("Costco"), failing("BJs"))
+    assert command(connect, client, SKU, "--pack", "12", "--compare", "--by", "Kevin", when=BEFORE) == 0
+    assert len(client.sent) == 4
+    with connect() as conn:
+        assert row(conn).store == "Amazon"
