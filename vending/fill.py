@@ -68,10 +68,11 @@ purchases" in `vending.planner`.
 A line's only backup is a substitute: another drink, stored for the picked plan in `fill_substitutes`
 (`python -m vending.alternates`). Its store, pack, link and price are the
 substitute's own primary sourcing row; its max per pack is the lower of that row's and the one stored. The
-request's alternate then names the substitute's `sku`. The planner refuses one on a pooled line, one that
-isn't active in the catalog, and one that doesn't fit the column (`bad_sourcing`). Its row must have a checked
-price (`no_checked_price`) from the last week (`stale_price`), and its most-we-pay must not pass the pick's for
-the line (`pick_deviation`).
+request's alternate then names the substitute's `sku`. A substitute never refuses the fill: one with no checked
+price, a price over a week old or over its max, on a pooled line, not active in the catalog, or that doesn't fit
+the column is dropped with an `alternate_dropped` warning, the same in the preview and the submit, and the line
+goes without it (`planner._judge_backup`). Its most-we-pay must not pass the pick's for the line
+(`pick_deviation`).
 
 The submit needs `--hash`, the hash the preview printed, and refuses
 (`plan_changed`) when the plan now hashes to anything else. The hash covers the
@@ -240,46 +241,34 @@ def substitutes(conn: psycopg.Connection, plan_id: int) -> dict[str, Substitute]
 
 
 def with_substitutes(gathered: planning.Gathered, checked: plan_rounds.Round,
-                     subs: dict[str, Substitute]) -> tuple[planning.Gathered, list[Refusal]]:
-    """`gathered` with each substitute as its line's alternate, and a refusal for each whose drink has no checked
-    primary row. Pure. It replaces the table's alternate row, the same drink at another store, which the bridge
-    refuses as an alternate (#270). The substitute's row is the table's (`gathered.sourcing_rows`), so the guards
-    judge it as the planner used it."""
-    rows = {(o.sku, o.rank): o for o in gathered.sourcing_rows}
+                     subs: dict[str, Substitute]) -> planning.Gathered:
+    """`gathered` with each substitute as its line's alternate. Pure. It replaces the table's alternate row, the same
+    drink at another store, which the bridge refuses as an alternate (#270). Each is built from its drink's checked
+    primary row, its max held to the one stored (`planning.backup_option`, as the agent's backup is). One with no
+    checked price, or one over a week old, is dropped with a warning (`gathered.backup_warnings`), and the planner
+    judges the rest (`planner._judge_backup`): a backup never refuses the fill, it only goes without."""
     table = {s.product: s for s in gathered.current.sourcing_table}
     ours = {s.sku for s in checked.slots.values() if s.sku}
-    refusals = []
+    dropped = []
     for sku, sub in sorted(subs.items()):
         source = table.get(sku)
         if sku not in ours or source is None:
             continue
-        row = rows.get((sub.substitute, "primary"))
-        if row is None or not row.store or row.expected_cents is None:
-            used = sorted(s.slot for s in checked.slots.values() if s.sku == sku)
-            refusals.append(Refusal(NO_CHECKED_PRICE, (
-                f"{sku}'s substitute {sub.substitute} has no checked primary price, and the request would send it "
-                f"for slot{'s' if len(used) > 1 else ''} {', '.join(used)}; look it up (python -m "
-                f"vending.price_search {sub.substitute} --pack N --compare --by NAME), or run python -m "
-                "vending.alternates again"), used[0] if len(used) == 1 else None))
+        option, why = planning.backup_option(gathered.sourcing_rows, sub.substitute, gathered.now, sub.max_cents)
+        if option is None:
+            dropped.append(f"{planner.ALTERNATE_DROPPED}: {sku}'s substitute {sub.substitute} {why}, so its line is "
+                           f"sent without it; look it up (python -m vending.price_search {sub.substitute} --pack N "
+                           "--compare --by NAME), or run python -m vending.alternates again")
             continue
-        table[sku] = replace(source, alternate=planner.PurchaseOption(
-            store=row.store, units_per_pack=row.units_per_pack, max_price_per_pack=min(row.max_cents, sub.max_cents),
-            url=row.url, expected_price_per_pack=row.expected_cents, pack_description=row.pack_description,
-            sku=sub.substitute))
+        table[sku] = replace(source, alternate=option)
     current = replace(gathered.current, sourcing_table=tuple(table[k] for k in sorted(table)))
-    return replace(gathered, current=current), refusals
+    return replace(gathered, current=current, backup_warnings=(*gathered.backup_warnings, *dropped))
 
 
-def _substituting(conn: psycopg.Connection, pick: Picked,
-                  found: dict) -> Callable[[planning.Gathered], planning.Gathered]:
-    """The planner's `adjust` for the fill: the picked plan's substitutes, read now. Their refusals go in
-    `found["refusals"]`."""
+def _substituting(conn: psycopg.Connection, pick: Picked) -> Callable[[planning.Gathered], planning.Gathered]:
+    """The planner's `adjust` for the fill: the picked plan's substitutes, read now."""
     subs = substitutes(conn, pick.id)
-
-    def adjust(gathered: planning.Gathered) -> planning.Gathered:
-        adjusted, found["refusals"] = with_substitutes(gathered, pick.round, subs)
-        return adjusted
-    return adjust
+    return lambda gathered: with_substitutes(gathered, pick.round, subs)
 
 
 def picked(conn: psycopg.Connection, ours: tuple[str, ...]) -> Picked:
@@ -550,13 +539,12 @@ def preview(conn: psycopg.Connection, bridge: Bridge, now: datetime | None = Non
                 "anyway, add --late to the submit"] if late else []
     if pick.round is None:
         return Preview(pick, None, None, tuple(own), tuple(deadline), ours=ours, late=late)
-    swapped: dict = {}
     try:
         plan, gathered = planning.plan(conn, desired_state(pick.round), bridge, now, pool=True, count_takings=False,
-                                       adjust=_substituting(conn, pick, swapped))
+                                       adjust=_substituting(conn, pick))
     except planning.NotReady as blocked:
         return Preview(pick, None, None, tuple(own), tuple(deadline), blocked=str(blocked), ours=ours, late=late)
-    own = _unique([*own, *swapped.get("refusals", ()), *input_refusals(pick.round, gathered),
+    own = _unique([*own, *input_refusals(pick.round, gathered),
                    *limits(plan, pick.round, ours)])
     return Preview(pick, plan, gathered, _merge(own, plan.refusals),
                    (*deadline, *plan.warnings, *day_one_warnings(plan, gathered.now, visit)), ours=ours, late=late,
@@ -598,8 +586,7 @@ def submit(conn: psycopg.Connection, bridge: Callable[[], Bridge], connect: Call
         if pick.round is None:
             raise Refused([*own, *_deadline(conn, now, late)])
         desired = desired_state(pick.round)
-        swapped: dict = {}
-        adjust = _substituting(conn, pick, swapped)
+        adjust = _substituting(conn, pick)
         if own:
             try:
                 plan, _ = planning.plan(conn, desired, bridge(), now, pool=True, count_takings=False, adjust=adjust)
@@ -610,7 +597,7 @@ def submit(conn: psycopg.Connection, bridge: Callable[[], Bridge], connect: Call
 
         def before_send(conn: psycopg.Connection, plan: planner.Plan,
                         gathered: planning.Gathered) -> list[Refusal]:
-            found = [*swapped.get("refusals", ()), *input_refusals(pick.round, gathered),
+            found = [*input_refusals(pick.round, gathered),
                      *limits(plan, pick.round, ours), *_inputs_changed(conn, gathered),
                      *_before_send(conn, plan, pick, ours, expected, now, late)]
             if devs := deviations(plan, pick.round):

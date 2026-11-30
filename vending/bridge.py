@@ -176,6 +176,42 @@ class BridgeRateLimited(BridgeError):
     """Still `429` after every retry. Later calls in the same run would only make it worse."""
 
 
+# The purchase route, and our own code for a body we won't send because the bridge would refuse it.
+PURCHASE_ROUTE = "/api/v1/purchase-requests"
+SAME_SKU_ALTERNATE = "same_sku_alternate"
+
+
+class BridgeRefusedLocally(BridgeError):
+    """A purchase body we never sent: a line's alternate is the primary's own product (SKU), which the bridge
+    refuses with `422 alternate_same_as_primary`, and a second refusal in a day locks submissions until midnight
+    (#270). Raised before any connection is opened, so nothing left this machine. `code` is `SAME_SKU_ALTERNATE`."""
+
+    def __init__(self, problems: list[str]):
+        super().__init__(f"{SAME_SKU_ALTERNATE}: not sent: " + "; ".join(problems))
+        self.code, self.problems = SAME_SKU_ALTERNATE, problems
+
+
+def same_sku_alternates(body: object) -> list[str]:
+    """Each line of a purchase body whose alternate carries the primary's own SKU, in words; [] if none. The last
+    check before a purchase request is sent (`Bridge.post`, `Bridge.post_answer`, `submit_desired_state`): the
+    planner drops such an alternate (`planner.ALTERNATE_SAME_SKU_DROPPED`), so this finds one only by a fault."""
+    lines = body.get("lines") if isinstance(body, dict) else None
+    found = []
+    for i, line in enumerate(lines if isinstance(lines, list) else []):
+        primary = line.get("primary") if isinstance(line, dict) else None
+        alternate = line.get("alternate") if isinstance(line, dict) else None
+        if isinstance(primary, dict) and isinstance(alternate, dict) and alternate.get("sku") == primary.get("sku"):
+            found.append(f"line {i} (slot {line.get('slot')}): its alternate is {primary.get('sku')}, the primary's "
+                         "own product")
+    return found
+
+
+def _check_purchase(path: str, body: object) -> None:
+    """Raise `BridgeRefusedLocally` for a purchase body the bridge would refuse for a same-SKU alternate."""
+    if path.split("?", 1)[0].rstrip("/") == PURCHASE_ROUTE and (problems := same_sku_alternates(body)):
+        raise BridgeRefusedLocally(problems)
+
+
 class Bridge:
     def __init__(self, base_url: str | None = None, api_key: str | None = None):
         self.base_url = (base_url or settings.require(
@@ -217,7 +253,10 @@ class Bridge:
         A redirect isn't followed: it comes back as `BridgeAnswered` with its
         `3xx`. urllib would follow a `303` with a GET, and that GET's status
         would pass for the bridge's answer to the POST.
+
+        A purchase body with a same-SKU alternate raises `BridgeRefusedLocally` before anything is sent.
         """
+        _check_purchase(path, body)
         return json.loads(self._once("POST", path, body, keep_body=True, redirects=False))
 
     def post_answer(self, path: str, body: dict, *, ready: Callable[[], None] | None = None) -> PostAnswer:
@@ -237,10 +276,14 @@ class Bridge:
         submit tool's last checks, with the clock read at that moment, so a slow connect can't carry a send past a
         cutoff. Whatever it raises closes the connection and goes up unchanged: nothing was sent.
 
+        A purchase body with a same-SKU alternate raises `BridgeRefusedLocally` before the connection is opened:
+        nothing is sent (#270).
+
         It uses `http.client` directly, not urllib, so no redirect is followed and connecting is its own step.
         It honors `http_proxy`, `https_proxy` and `no_proxy` as urllib does for the rest of this client
         (`_route`): on Azure the bridge is reachable only through Tailscale's proxy (`docker/entrypoint.sh`).
         """
+        _check_purchase(path, body)
         response, data = self._exchange(
             "POST", path, json.dumps(body).encode(),
             {"Content-Type": "application/json", "Accept": "application/json", "Accept-Encoding": "identity"},

@@ -290,7 +290,12 @@ agent starts a run knowing how fresh each number is. It does not replace `get_ac
 - **Inputs**: `desired`, the state all our slots should be in after the next visit:
   - `slots`: each with `slot`, and either `keep: true` or a `product` (catalog SKU), a
     `sale_price` (shelf price including tax, such as `"2.50"`) and an optional `fill_to` (units on
-    the rail after the visit; omitted means fill the column).
+    the rail after the visit; omitted means fill the column). Optional `backup`: another drink
+    (catalog SKU) the worker buys for the slot if its product can't be bought. It is the line's
+    alternate, bought at that drink's checked primary sourcing row. Only for a slot that is empty
+    now; one drink backs at most 2 lines; the worst case counts the dearer choice. One that can't
+    be used is dropped with a warning (`alternate_dropped`, or `alternate_same_sku_dropped` for the
+    slot's own product), never refused.
   - `off_cycle`: `true` asks for a midweek visit, which costs the midweek fee ($25 by default).
   - `sourcing`: per product to buy, a `primary` and optional `alternate` purchase option (`store`,
     one of `Walmart`, `Costco`, `Amazon`, `BJs`; `units_per_pack` 1 to 60; `max_price_per_pack`;

@@ -21,6 +21,10 @@ class DesiredSlot(BaseModel):
     fill_to: int | None = Field(None, ge=0, description="Units on the rail after the visit; omit to fill the column. "
                                 "The loading chart gives 7 to 11 depending on the package (20 oz bottle 7, 12 oz can 8); "
                                 "a product a person counted may differ")
+    backup: str | None = Field(None, description=(
+        "Optional: another drink (catalog SKU, not this slot's product) the worker buys for this slot if the "
+        "product can't be bought, e.g. a store may be out. Bought at its sourcing-table price. Only for a slot "
+        "that is empty now; one drink backs at most 2 slots. One that can't be used is dropped with a warning"))
 
 
 class PurchaseOption(BaseModel):
@@ -37,7 +41,8 @@ class Sourcing(BaseModel):
     primary: PurchaseOption
     alternate: PurchaseOption | None = Field(None, description=(
         "Never sent: it is the same product, and the bridge refuses an alternate that is the primary's product "
-        "even at another store. The plan drops it and warns alternate_same_sku_dropped"))
+        "even at another store. The plan drops it and warns alternate_same_sku_dropped. For a backup, give the "
+        "slot a backup drink"))
     extra_units_to_closet: int = Field(0, ge=0)
 
 

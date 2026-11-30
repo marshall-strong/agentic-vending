@@ -538,10 +538,12 @@ class Refusals(unittest.TestCase):
         self.assertTrue(any("Amazon cutoff" in w for w in p.warnings))
         self.assertTrue(plan(pickle_17(), now=WEDNESDAY_LATE).ok)
 
-    def test_an_in_store_substitute_counts_too(self):
+    def test_a_substitute_past_its_stores_cutoff_is_dropped_not_refused(self):
         given = Sourcing(PICKLE, TABLE[2].primary, PurchaseOption("BJs", 12, "29.99", sku=SPRITE))
         p = plan(pickle_17(), now=FRIDAY_MIDNIGHT, sourcing=[given], slots=EMPTY_17)
-        self.assertEqual(codes(p), ["past_cutoff"])
+        self.assertEqual(codes(p), [])
+        self.assertIsNone(line(p, "17").purchase.alternate)
+        self.assertTrue(any(w.startswith("alternate_dropped: slot 17") and "BJs cutoff" in w for w in p.warnings))
 
     def test_off_cycle_ignores_the_friday_cutoffs(self):
         # Ordered on a Friday for a visit on another day: no refusal, no Amazon warning.
@@ -1037,10 +1039,12 @@ class TestWildcard(unittest.TestCase):
         # Extras to the closet count: 60 more units is six 12-packs at $29.99.
         extras = replace(TABLE[2], extra_units_to_closet=60)
         self.assertEqual(codes(wild(pickle_17(price="7.50"), sourcing=(extras,))), ["wildcard"])
-        # So does a dear substitute.
+        # A dear substitute is dropped instead: a backup is never worth refusing the order for.
         alt = Sourcing(PICKLE, PurchaseOption("Amazon", 12, "29.99", url=PICKLE_URL),
                        PurchaseOption("Walmart", 24, "90.00", sku=SPRITE))
-        self.assertEqual(codes(wild(pickle_17(price="7.50"), sourcing=(alt,), slots=EMPTY_17)), ["wildcard"])
+        p = wild(pickle_17(price="7.50"), sourcing=(alt,), slots=EMPTY_17)
+        self.assertEqual(codes(p), [])
+        self.assertTrue(any(w.startswith("alternate_dropped: slot 17") and "wildcard" in w for w in p.warnings))
         # The same $85.00 purchase in a regular slot has no cap (only the ceiling).
         self.assertTrue(wild(pickle_17(price="6.50"), slot="18", sourcing=(dear,)).ok)
 

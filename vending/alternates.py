@@ -58,7 +58,7 @@ CHANGED = "changed_meanwhile"
 OVER_LIMIT = "over_limit"
 # One substitute drink backs at most this many lines: on plan #9 (28 Nov) one Amazon listing backed four, so all four
 # would go empty if it ran out.
-SUBSTITUTE_SHARE_MAX = 2
+SUBSTITUTE_SHARE_MAX = planner.SUBSTITUTE_SHARE_MAX
 
 
 class NoPlan(RuntimeError):
@@ -129,9 +129,9 @@ def trial(gathered: planning.Gathered, checked: plan_rounds.Round, rows: dict,
     table = _ordered(rows)
     given = replace(gathered, sourcing_rows=table, current=replace(gathered.current,
                                                                     sourcing_table=sourcing.to_planner(list(table))))
-    given, swapped = fill.with_substitutes(given, checked, subs or {})
+    given = fill.with_substitutes(given, checked, subs or {})
     planned = planning.plan_gathered(given, fill.desired_state(checked), pool=True)
-    refusals = frozenset(_key(r) for r in (*swapped, *planned.refusals, *fill.input_refusals(checked, given)))
+    refusals = frozenset(_key(r) for r in (*planned.refusals, *fill.input_refusals(checked, given)))
     cost = planned.cost
     most = 0 if cost is None else cost.max_cents - cost.visit_fee_cents
     return Trial(planned, frozenset(fill.deviations(planned, checked)), refusals, most)
@@ -149,6 +149,20 @@ def _key(r: Refusal) -> tuple[str, str | None, str | None]:
 
 def _substitute_deviates(t: Trial, sku: str) -> bool:
     return any(d.startswith(f"{sku} (substitute") for d in t.deviations)
+
+
+def _not_taken(t: Trial, sku: str, sub: str) -> str | None:
+    """Why the fill planned in `t` doesn't send `sub` as the alternate of `sku`'s line, or None. The planner drops a
+    backup it can't use, with a warning, rather than refuse the fill (`planner._judge_backup`), so a trial shows a
+    dropped one only here."""
+    lines = [ln for ln in t.plan.lines if ln.product == sku and ln.purchase is not None]
+    if lines and all(ln.purchase.alternate is not None and ln.purchase.alternate.sku == sub for ln in lines):
+        return None
+    said = next((w for w in t.plan.warnings if w.startswith(planner.ALTERNATE_DROPPED) and f" {sub} " in w
+                 and f" for {sku} " in w), None)
+    if said is not None and "-pack) " in said:
+        return said.split("-pack) ", 1)[1].removesuffix(", so the line is sent without it")
+    return "the fill wouldn't send it" + (f" ({said})" if said else "")
 
 
 def _worse(now: Trial, then: Trial, floor_cents: int) -> str | None:
@@ -213,7 +227,7 @@ def backups(conn: psycopg.Connection, bridge: Bridge, now: datetime | None = Non
             subs = {k: v for k, v in subs.items() if k != p.sku}
             current = trial(gathered, pick.round, rows, subs)
             why_not = (_stored_problem(stored, had, since, visit, now) or _shared(subs, judged, p.sku, had.substitute)
-                       or _worse(current, with_sub, floor_cents))
+                       or _not_taken(with_sub, p.sku, had.substitute) or _worse(current, with_sub, floor_cents))
             if why_not is None:
                 subs, current = {**subs, p.sku: had}, with_sub
                 lines.append(Line(p.sku, primary, stored, stored, "kept", f"its stored substitute {had.substitute}"))
@@ -236,7 +250,7 @@ def backups(conn: psycopg.Connection, bridge: Bridge, now: datetime | None = Non
                 continue
             attempt_subs = {**subs, p.sku: fill.Substitute(p.sku, option.sku, most)}
             tried = trial(gathered, pick.round, rows, attempt_subs)
-            problem = _worse(current, tried, floor_cents)
+            problem = _not_taken(tried, p.sku, option.sku) or _worse(current, tried, floor_cents)
             if problem is None:
                 subs, current = attempt_subs, tried
                 picked_sub = replace(option, rank="alternate", max_cents=min(option.max_cents, most))
@@ -445,8 +459,8 @@ def main(argv: list[str] | None = None, *, bridge: Callable[[], Bridge] = Bridge
     parser.add_argument("--write", action="store_true", help="store the substitutes; without it, a dry run")
     parser.add_argument("--by", help="your name, for the log (required with --write)")
     parser.add_argument("--max-age", type=float, default=DEFAULT_MAX_AGE_HOURS, metavar="HOURS",
-                        help=f"use substitute prices checked in the last HOURS (default {DEFAULT_MAX_AGE_HOURS}, at most "
-                             f"{MOST_MAX_AGE_HOURS})")
+                        help=f"use substitute prices checked in the last HOURS (default {DEFAULT_MAX_AGE_HOURS}, "
+                             f"at most {MOST_MAX_AGE_HOURS})")
     parser.add_argument("--visit", type=date.fromisoformat, default=fill.DAY_ONE_VISIT,
                         help=f"the stocking day, for the store cutoffs (default {fill.DAY_ONE_VISIT})")
     args = parser.parse_args(argv)

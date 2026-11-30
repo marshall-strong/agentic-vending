@@ -339,6 +339,10 @@ python -m vending.alternates --write --by NAME     # store them
   only a change that lowers it is kept, and `--write` writes nothing (`over_limit`).
 - **Output.** Each line: kept, substitute, removed, or none with each drink's reason. Then pooled lines left without
   one, how many lines have a substitute, the lines with a backup before and after, and the cap room.
+- **The fill never refuses for one.** A stored substitute the fill can't use (its price now over the stored max,
+  no checked price, a price over a week old, a pooled line, and so on) is dropped with an `alternate_dropped`
+  warning, and the line goes without it (`planner._judge_backup`). The agent's own `backup` drink is built and
+  judged the same way (`planning.backup_option`).
 - **Stored** in `fill_substitutes` in the write gate. A changed pick, changed substitutes or any changed row of the
   plan's drinks refuses the write (`changed_meanwhile`). It takes the SKU lock every sourcing writer takes, so a
   `sourcing set` at the same time waits.

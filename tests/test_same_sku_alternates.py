@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 import pytest
 
 from tests.test_planner import (
-    CONFIG, MTDEW, PICKLE, TABLE, TUESDAY, current, desired, floor_of, line, pickle_17, plan, restock_15,
+    CONFIG, EMPTY_17, MTDEW, PICKLE, TABLE, TUESDAY, current, desired, floor_of, line, pickle_17, plan, restock_15,
 )
 from vending.planner import ALTERNATE_SAME_SKU_DROPPED, ON_HAND, PurchaseOption, Sourcing, plan_restock
 
@@ -54,6 +54,14 @@ def test_an_alternate_naming_the_lines_own_sku_is_dropped_not_refused():
     p = plan(pickle_17(), table=table)
     assert p.ok, p.refusals
     assert no_same_sku_alternate(p.request()) and len(dropped(p)) == 1
+
+
+def test_a_primary_naming_another_product_is_refused_so_no_body_carries_b_over_b():
+    """Review of #273: product A with primary.sku B and alternate.sku B passed and sent B/B."""
+    b = PurchaseOption("Walmart", 12, "29.99", sku=MTDEW)
+    p = plan(pickle_17(), sourcing=[Sourcing(PICKLE, b, b)], slots=EMPTY_17)
+    assert "bad_sourcing" in [r.code for r in p.refusals]
+    assert any("another product than the line's" in r.message for r in p.refusals)
 
 
 def test_a_pooled_line_drops_it_too():
@@ -127,17 +135,23 @@ def test_the_agents_preview_says_the_tables_alternate_is_dropped(db, fake):  # n
 
 
 def test_the_agents_submit_never_sends_the_tables_same_drink_alternate(db, fake, monkeypatch):  # noqa: F811
+    """Submitted with the preview's hash, as the agent does: the body posted is the one the preview showed."""
     monkeypatch.setattr(ledger, "db_now", lambda conn: AGENT_NOW)
     ready(db, capacity=15)
     stocked(db)
     table_row(db, fake)
     walmart_alternate(db)
-    reply = call("submit_desired_state", {"desired": agent_desired(coke_15(fill_to=15)).model_dump()}
+    desired = agent_desired(coke_15(fill_to=15)).model_dump()
+    previewed = call("preview_desired_state", {"desired": desired}).structuredContent
+    assert previewed["plan_hash"]
+    reply = call("submit_desired_state", {"desired": desired, "expected_plan_hash": previewed["plan_hash"]}
                  ).structuredContent
     assert reply["success"], reply
     [posted] = fake.posts
+    assert posted["lines"] == [ln["api"] for ln in previewed["lines"]]
     assert no_same_sku_alternate(posted) and "alternate" not in posted["lines"][0]
     assert any(w.startswith(ALTERNATE_SAME_SKU_DROPPED) for w in reply["warnings"])
+    assert reply["warnings"] == previewed["warnings"]
     # The action log keeps the reply, its warnings included.
     [(logged,)] = db.execute("select result::text from action_log where tool = 'submit_desired_state'").fetchall()
     assert ALTERNATE_SAME_SKU_DROPPED in logged
@@ -167,13 +181,78 @@ def test_an_unchecked_or_stale_same_drink_alternate_no_longer_refuses_the_fill(d
     assert fill_preview(schema_url, fake).ok
 
 
-def test_the_fill_sends_a_stored_substitute_even_when_a_same_drink_alternate_is_stored(db, fake, schema_url):  # noqa: F811
+def test_the_fill_sends_a_stored_substitute_even_when_a_same_drink_alternate_is_stored(  # noqa: F811
+        db, fake, schema_url):
     plan_id = seed(db, fake)
     sourcing.set_option(db, option("COKE20", "alternate", store="Walmart", expected_cents=1199, max_cents=1300), NOW)
     substitute(db, plan_id, "COKE20", "PICKLE", 1000)
     p = fill_preview(schema_url, fake)
     assert p.ok and lone_line(p)["alternate"]["sku"] == "PICKLE"
     assert not any(w.startswith(ALTERNATE_SAME_SKU_DROPPED) for w in p.warnings)
+    assert fill.main(["--submit", "--hash", p.approval, "--by", "Test Submitter"], bridge=fake.client,
+                     connect=lambda: open_in(*schema_url), now=NOW) == 0
+    [posted] = fake.posts
+    assert posted == p.plan.request()
+
+
+def test_a_masked_substitute_over_its_stored_cap_is_dropped_not_refused(db, fake, schema_url):  # noqa: F811
+    """Review of #273: a substitute stored under a same-drink row ($9.25 cap) wakes up once that row is never sent.
+    Its drink was checked again at $9.50, under its own $10.00 max but over the stored cap. The fill used to refuse
+    whole (bad_sourcing); now the backup is dropped, the same way in the preview and the submit."""
+    plan_id = seed(db, fake)
+    sourcing.set_option(db, option("COKE20", "alternate", store="Walmart", expected_cents=1199, max_cents=1300), NOW)
+    substitute(db, plan_id, "COKE20", "PICKLE", 925)
+    sourcing.set_option(db, option("PICKLE", store="Walmart", units_per_pack=12, expected_cents=950, max_cents=1000,
+                                   url=None, checked_at=NOW - timedelta(hours=1)), NOW)
+    p = fill_preview(schema_url, fake)
+    assert p.ok, p.refusals
+    assert "alternate" not in lone_line(p)
+    [said] = [w for w in p.warnings if w.startswith("alternate_dropped: ")]
+    assert "PICKLE" in said and "over its max of $9.25" in said
+    assert fill.main(["--submit", "--hash", p.approval, "--by", "Test Submitter"], bridge=fake.client,
+                     connect=lambda: open_in(*schema_url), now=NOW) == 0
+    [posted] = fake.posts
+    assert posted == p.plan.request()
+    [(logged,)] = db.execute("select result::text from action_log where tool = 'fill.submit'").fetchall()
+    assert said.split(": ", 1)[1][:40] in logged
+
+
+# --- The last seam: the bridge client and the submit check the exact body ------------------------------------
+
+SAME = {"off_cycle": False, "lines": [{"slot": "15", "source": "purchase",
+                                        "primary": {"sku": "COKE20", "store": "Costco", "packs": 1},
+                                        "alternate": {"sku": "COKE20", "store": "Walmart", "packs": 1}}]}
+
+
+@pytest.mark.parametrize("send", ["post", "post_answer"])
+def test_the_bridge_client_never_sends_a_same_sku_alternate(db, fake, send):  # noqa: F811
+    from vending.bridge import SAME_SKU_ALTERNATE, BridgeRefusedLocally
+    with pytest.raises(BridgeRefusedLocally) as refused:
+        getattr(fake.client(), send)("/api/v1/purchase-requests", SAME)
+    assert refused.value.code == SAME_SKU_ALTERNATE and "slot 15" in str(refused.value)
+    assert fake.posts == []
+
+
+def test_a_planner_fault_is_refused_before_the_attempt_is_saved(db, fake, monkeypatch):  # noqa: F811
+    """If the planner ever emitted one, the submit refuses the exact body before saving the attempt or sending."""
+    from vending import planner
+    monkeypatch.setattr(ledger, "db_now", lambda conn: AGENT_NOW)
+    ready(db, capacity=15)
+    stocked(db)
+    table_row(db, fake)
+    real = planner.Line.to_api
+
+    def faulty(self):
+        body = real(self)
+        if body.get("source") == "purchase":
+            body["alternate"] = dict(body["primary"], store="Walmart")
+        return body
+    monkeypatch.setattr(planner.Line, "to_api", faulty)
+    reply = call("submit_desired_state", {"desired": agent_desired(coke_15(fill_to=15)).model_dump()}
+                 ).structuredContent
+    assert not reply["success"] and [r["code"] for r in reply["refusals"]] == ["same_sku_alternate"]
+    assert fake.posts == []
+    assert db.execute("select count(*) from purchase_submissions").fetchone() == (0,)
 
 
 def test_the_backup_step_never_writes_a_same_drink_alternate(db, fake, schema_url, capsys):  # noqa: F811

@@ -21,6 +21,13 @@ def with_alternate(product, alternate):
     return tuple(replace(s, alternate=alternate) if s.product == product else s for s in TABLE)
 
 
+def dropped(p, slot, why):
+    """The plan isn't refused for the backup: it is dropped with a warning saying why, and the line goes without."""
+    assert not [r for r in p.refusals if r.slot == slot and r.code == "bad_sourcing"], p.refusals
+    assert line(p, slot).purchase.alternate is None
+    assert any(w.startswith(f"alternate_dropped: slot {slot}:") and why in w for w in p.warnings), p.warnings
+
+
 # --- The planner (pure) -------------------------------------------------------------------------------
 
 def test_a_substitute_alternate_names_its_own_sku_and_change_product():
@@ -41,14 +48,14 @@ def test_a_substitute_goes_only_into_an_empty_slot():
     """Sol, #257: six units of the substitute already in the column would stay (change_product false), outside
     the floor and the column count."""
     p = plan_restock(current(table=with_alternate(PICKLE, SUB)), desired(pickle_17()), CONFIG, TUESDAY)
-    assert any("only into an empty slot" in r.message for r in p.refusals)
+    dropped(p, "17", "only into an empty slot")
 
 
 def test_a_substitute_needs_a_known_column_capacity():
     config = replace(CONFIG, capacity_overrides={k: v for k, v in CONFIG.capacity_overrides.items() if k != COKE})
     p = plan_restock(current(table=with_alternate(PICKLE, SUB), slots=EMPTY_17), desired(pickle_17()), config,
                      TUESDAY)
-    assert any("no known column capacity" in r.message for r in p.refusals)
+    dropped(p, "17", "no known column capacity")
 
 
 def test_the_wildcards_drink_stays_in_one_slot_with_substitutes():
@@ -57,7 +64,7 @@ def test_the_wildcards_drink_stays_in_one_slot_with_substitutes():
     config = replace(CONFIG, wildcard_slot="17")
     p = plan_restock(current(table=with_alternate(PICKLE, SUB), slots=EMPTY_17), desired(pickle_17()), config,
                      TUESDAY)
-    assert any("the wildcard's drink must be in no other slot" in r.message for r in p.refusals)
+    dropped(p, "17", "the wildcard's drink must be in no other slot")
     # Slot 18, a regular slot, backs Pickle Potion up with the wildcard's own drink.
     empty = {s: SlotState(s, None, None, 0, None) for s in ("17", "18")}
     pickle_sub = PurchaseOption("Walmart", 24, "34.99", expected_price_per_pack="29.99", sku=PICKLE)
@@ -65,7 +72,7 @@ def test_the_wildcards_drink_stays_in_one_slot_with_substitutes():
     p = plan_restock(current(table=table, slots=empty),
                      desired(pickle_17(), DesiredSlot("18", product=COKE, sale_price="2.50", fill_to=6)),
                      config, TUESDAY)
-    assert any("is the wildcard's drink" in r.message for r in p.refusals)
+    dropped(p, "18", "is the wildcard's drink")
 
 
 def test_the_shopping_list_names_the_substitute_drink():
@@ -85,26 +92,24 @@ def test_without_a_sku_the_alternate_is_the_lines_own_drink_and_is_never_sent():
 @pytest.mark.parametrize("case, sku, code_text", [
     ("inactive", "OLD-SODA", "not active in the catalog"),
 ])
-def test_a_substitute_the_bridge_would_refuse_is_refused(case, sku, code_text):
+def test_a_substitute_the_bridge_would_refuse_is_dropped(case, sku, code_text):
     p = plan_restock(current(table=with_alternate(PICKLE, replace(SUB, sku=sku)), slots=EMPTY_17),
                      desired(pickle_17()), CONFIG, TUESDAY)
-    assert "bad_sourcing" in codes(p)
-    assert any(code_text in r.message for r in p.refusals)
+    assert p.ok, p.refusals
+    dropped(p, "17", code_text)
 
 
-def test_a_substitute_that_does_not_fit_the_column_is_refused():
+def test_a_substitute_that_does_not_fit_the_column_is_dropped():
     config = replace(CONFIG, capacity_overrides={**CONFIG.capacity_overrides, COKE: 4})
     p = plan_restock(current(table=with_alternate(PICKLE, SUB), slots=EMPTY_17), desired(pickle_17()), config,
                      TUESDAY)
-    assert "bad_sourcing" in codes(p)
-    assert any("holds at most 4" in r.message for r in p.refusals)
+    dropped(p, "17", "holds at most 4")
 
 
-def test_a_substitute_on_a_pooled_line_is_refused():
+def test_a_substitute_on_a_pooled_line_is_dropped():
     two = (pickle_17(), DesiredSlot("18", product=PICKLE, sale_price="3.00", fill_to=6))
     p = plan_restock(current(table=with_alternate(PICKLE, SUB)), replace(desired(*two), pool=True), CONFIG, TUESDAY)
-    assert "bad_sourcing" in codes(p)
-    assert any("pooled" in r.message for r in p.refusals)
+    dropped(p, "17", "pooled")
 
 
 # --- The fill and the backup step (database) ----------------------------------------------------------
@@ -182,11 +187,13 @@ def test_a_substitute_dearer_than_the_pick_is_a_deviation(db, fake, schema_url):
     assert any(d.startswith("COKE20 (substitute PICKLE, Walmart)") and "at most $14.00" in d for d in p.deviations)
 
 
-def test_a_substitute_on_a_pooled_line_refuses_the_fill(db, fake, schema_url):  # noqa: F811
+def test_a_substitute_on_a_pooled_line_is_dropped_and_the_fill_goes_on(db, fake, schema_url):  # noqa: F811
     plan_id = seed(db, fake)
     substitute(db, plan_id, "PICKLE", "COKE20", 1300)
     p = preview(schema_url, fake)
-    assert not p.ok and any(r.code == "bad_sourcing" and "pooled" in r.message for r in p.refusals)
+    assert p.ok, p.refusals
+    assert any(w.startswith("alternate_dropped: slot ") and "pooled" in w for w in p.warnings)
+    assert all("alternate" not in ln.to_api() for ln in p.plan.lines if ln.purchase is not None)
 
 
 def test_a_stale_substitute_price_refuses_the_fill(db, fake, schema_url):  # noqa: F811
@@ -214,13 +221,15 @@ def test_the_backup_step_gives_a_line_with_no_other_store_a_substitute(db, fake,
 
 
 def test_a_stored_substitute_that_no_longer_fits_is_removed(db, fake, schema_url, capsys):  # noqa: F811
-    """Sol, #257: a stored substitute repriced over its max refused the whole fill, and a rerun left it. Now it is
-    removed when nothing else fits."""
+    """Sol, #257: a stored substitute repriced over its max refused the whole fill, and a rerun left it. Now the
+    fill drops it and goes on (#270 review), and the backup step removes it when nothing else fits."""
     plan_id = seed(db, fake)
     substitute(db, plan_id, "COKE20", "PICKLE", 1000)
     sourcing.set_option(db, option("PICKLE", **{**PICKLE12, "expected_cents": 1400, "max_cents": 1500},
                                    checked_at=NOW - timedelta(hours=1)), NOW)
-    assert not preview(schema_url, fake).ok
+    p = preview(schema_url, fake)
+    assert p.ok and "alternate" not in lone_line(p)
+    assert any(w.startswith("alternate_dropped: slot ") and "over its max of $10.00" in w for w in p.warnings)
     assert alternates.main(["--write", "--by", "Test Runner"], bridge=fake.client,
                            connect=lambda: open_in(*schema_url), now=NOW) == 0
     out = capsys.readouterr().out

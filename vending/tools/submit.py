@@ -83,7 +83,8 @@ from datetime import datetime
 import psycopg
 
 from vending import ledger, planner, planning, submissions
-from vending.bridge import Bridge, BridgeNoAnswer, BridgeUnreachable, PostAnswer
+from vending.bridge import (Bridge, BridgeNoAnswer, BridgeRefusedLocally, BridgeUnreachable, PostAnswer,
+                            same_sku_alternates)
 from vending.ledger import money
 from vending.pricing import Refusal
 from vending.tools import WriteReply
@@ -91,6 +92,7 @@ from vending.tools.desired_state import DesiredState
 from vending.write_gate import Refused
 
 ROUTE = "/api/v1/purchase-requests"
+SAME_SKU_ALTERNATE = "same_sku_alternate"     # `vending.bridge.SAME_SKU_ALTERNATE`
 ACCEPTED_STATUS = 201
 # `PurchaseRequestPending`'s fields (`docs/bridge-openapi-2026-11-20.json`): an acceptance with any other isn't
 # the documented one, so it settles nothing.
@@ -237,6 +239,12 @@ def submit_desired_state(desired: DesiredState, bridge: Callable[[], Bridge],
         if refusals:
             raise Refused(refusals)
         body = plan.request()
+        # The bridge refuses a same-SKU alternate, and a second refusal locks submissions for the day (#270). The
+        # planner drops one; this, before the attempt is saved, is the last check on the exact body to be sent.
+        if problems := same_sku_alternates(body):
+            raise Refused([Refusal(SAME_SKU_ALTERNATE, (
+                "not sent: the bridge refuses an alternate of the primary's own product (alternate_same_as_primary): "
+                + "; ".join(problems)))])
         # The fee the plan quoted goes with the request, so the ledger charges what was
         # agreed now even if config.midweek_fee_cents changes later.
         fee = plan.cost.visit_fee_cents if plan.off_cycle else None
@@ -365,6 +373,9 @@ def _send(client: Bridge, plan: planner.Plan, body: dict, row: int, side: psycop
         submissions.settle(side, row, "not_filed", detail="nothing sent: " + "; ".join(
             f"{r.code}: {r.message}" for r in stopped.refusals))
         raise Refused(stopped.refusals) from None
+    except BridgeRefusedLocally as error:
+        submissions.settle(side, row, "not_filed", detail=f"nothing sent: {error}")
+        raise Refused([Refusal(error.code, str(error))]) from None
     except BridgeUnreachable as error:
         submissions.settle(side, row, "not_filed", detail=str(error))
         return SubmitReply(success=False, status="not_filed", submission=row, plan_hash=plan.plan_hash,

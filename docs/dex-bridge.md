@@ -178,7 +178,12 @@ to 500 characters) and `lines`, one per slot.
   `sale_price`, so it is another drink at its own price. Our planner never sends a same-SKU
   alternate: it drops it before any bridge call and says so with the warning
   `alternate_same_sku_dropped` (`vending.planner`), so the preview shows what the submit sends.
-  Our only alternates are substitutes (`fill_substitutes`, `python -m vending.alternates`).
+  Our only alternates are other drinks: the fill's substitutes (`fill_substitutes`,
+  `python -m vending.alternates`) and a slot's `backup` drink the agent names. Each is sent as
+  a full `PurchaseChoice` (`sku`, `store`, `packs`, `units_per_pack`, `max_price_per_pack`,
+  `sale_price`, `change_product`, and `url` for Amazon) from that drink's own sourcing row. As
+  a last check, the client and the submit refuse to send a body with a same-SKU alternate
+  (`same_sku_alternate`), before the attempt is saved and before any byte is written.
 - **`change_product` must be `true` exactly when the choice isn't what the slot holds now.**
   An empty slot accepts either.
 - **Every line is checked at once.** A `422 invalid_lines` lists every problem, each with

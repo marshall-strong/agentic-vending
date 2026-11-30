@@ -83,10 +83,13 @@ table's alternate row is never sent: the planner drops it and the preview warns 
 - The request's alternate names the substitute's `sku`, at its own primary sourcing row, with its own
   `change_product`. The bridge takes that (`docs/dex-bridge.md`).
 - Its max per pack is the lower of its row's and the one stored.
-- Refused (`bad_sourcing`): on a pooled line; a drink not active in the catalog; a slot with units in it (a
-  substitute goes only into an empty slot); a column capacity that isn't known, or one it doesn't fit; the
-  wildcard's backup being another slot's drink, or another slot's backup being the wildcard's drink.
-- Refused too: a row with no checked price (`no_checked_price`) or one over a week old (`stale_price`).
+- Dropped, never refused: a backup that can't be used doesn't stop the fill. The line goes without it and the
+  preview and the submit both warn `alternate_dropped` with the reason: a row with no checked price or one over
+  a week old; a price over its max (the lower of its row's and the one stored); a pooled line; a drink not active
+  in the catalog; a slot with units in it (a substitute goes only into an empty slot); a column capacity that
+  isn't known, or one it doesn't fit; the wildcard's backup being another slot's drink, or another slot's backup
+  being the wildcard's drink; a drink that already backs 2 lines; a price floor above the slot's price; a store
+  past its cutoff (`planner._judge_backup`).
 - The shopping list names the substitute drink, "only if" the line's drink is unavailable at its store.
 - A stored substitute replaces the table's alternate row. Without one, the line has no alternate.
 
@@ -166,7 +169,7 @@ It refuses, with every reason and nothing sent, when:
 - the plan was picked for another slot assignment than our slots (the server's assignment) now
   (`plan_assignment`);
 - a product has no sourcing row, store or checked price (`no_checked_price`, #202);
-- a product's primary price, or a substitute's, was checked more than a week ago (`stale_price`). The
+- a product's primary price was checked more than a week ago (`stale_price`). The
   agent's planner only warns about an old price, but the fill sends each choice to the stocker, so each must be
   checked again (`python -m vending.sourcing set SKU ... --by NAME`). The table's alternate row is never sent
   (#270), so its price refuses nothing;
