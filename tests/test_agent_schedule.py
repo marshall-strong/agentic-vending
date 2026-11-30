@@ -1260,3 +1260,20 @@ def test_a_submission_a_rehearsal_may_have_sent_still_counts_after_the_opening(s
     ledger.record(conn, "opening", 60000, "opening capital", "test", at=at(WED - timedelta(days=4), 20))
     lines = attention(conn, at(WED - timedelta(days=3), 12))
     assert [level for level, _ in lines] == ["bad"] and "May have sent" in lines[0][1]
+
+
+def test_a_run_due_before_the_opening_that_started_after_it_still_counts(schema_url, conn):
+    """#272 review: a run that started counts by when it started; only a time that never started goes by due_at."""
+    from vending import ledger
+
+    opened = at(WED, 14)
+    ledger.record(conn, "opening", 60000, "opening capital", "test", at=opened)
+    run = conn.execute("insert into agent_runs (mode, started_at, finished_at, status)"
+                       " values ('dry-run', %s, %s, 'failed') returning id",
+                       (opened + timedelta(minutes=1), opened + timedelta(minutes=9))).fetchone()[0]
+    conn.execute("insert into agent_schedule (due_at, latest_at, mode, outcome, started_at, finished_at, run_id)"
+                 " values (%s, %s, 'dry-run', 'failed', %s, %s, %s)",
+                 (opened - timedelta(minutes=5), opened + timedelta(hours=1), opened + timedelta(minutes=1),
+                  opened + timedelta(minutes=9), run))
+    lines = attention(conn, opened + timedelta(hours=2))
+    assert [level for level, _ in lines] == ["bad"] and "Before the ledger opening" not in lines[0][1]

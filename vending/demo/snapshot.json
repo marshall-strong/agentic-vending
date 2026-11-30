@@ -3369,6 +3369,9 @@
  "opened_at": {
   "$datetime": "2026-12-02T15:00:00+00:00"
  },
+ "runs_since": {
+  "$datetime": "2026-12-02T15:00:00+00:00"
+ },
  "next_scheduled_run": null,
  "key_dates": {
   "ok": true,

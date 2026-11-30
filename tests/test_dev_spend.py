@@ -413,6 +413,8 @@ def test_development_spend_stays_visible_after_the_opening_apart_from_the_600(co
     add(conn, et(25), cost="0.40")                                  # development, before the opening
     opening(conn)
     add(conn, OPEN + timedelta(hours=2), cost="0.15", run="r2")     # a test call after it
+    live = ledger.record_tokens(conn, "1.25", "claude-opus-5-5", 1000, 200, "live agent run 3 turn 1", at=OPEN)
+    add(conn, OPEN, purpose="live", cost="1.25", run="r3", label="agent run 3 turn 1", entry=live.id)  # at the opening
     snap = dashboard.snapshot(conn, NOW)
     data = snap["development_spend"]["data"]
     assert data["opened"] is True and data["to_opening"] == "$0.40" and data["after_opening"] == "$0.15"
@@ -426,3 +428,19 @@ def test_development_spend_stays_visible_after_the_opening_apart_from_the_600(co
     assert "$0.55" not in cell and "/ $85.00" not in cell        # the cell is the competition balance
     money = page.split('<section id="money">', 1)[1].split("</section>", 1)[0]
     assert not any(f in money for f in ("$0.55", "$0.40", "$0.15"))
+    # The balance is known, and the live charge at the opening is the competition's, not development's.
+    assert snap["money"]["ok"] and snap["money"]["data"]["opened"]
+    assert snap["money"]["data"]["tokens"] == "1.25" and "$1.25" in money
+    assert snap["money"]["data"]["balance"] == "598.75"
+    assert "$1.25" not in dev
+
+
+def test_after_the_opening_an_estimated_test_call_is_unconfirmed_and_dated(conn):
+    """#272 review: the total after the opening says what is still an estimate, and since when it has spend."""
+    from vending import dashboard
+
+    opening(conn)
+    add(conn, OPEN + timedelta(hours=2), cost="0.25", status="pending")
+    data = dashboard.snapshot(conn, NOW)["development_spend"]["data"]
+    assert data["total"] == "$0.25" and data["unconfirmed"] == "$0.2500"
+    assert data["since"] == "30 Nov 2026"

@@ -346,3 +346,20 @@ def test_a_refresh_page_carries_only_what_is_new(conn, page_conn):  # noqa: F811
                     tool_use_id="u2")
     newest = run_page.read(page_conn, run, NOW, after=later["last"])
     assert [(d["n"], d["changes"]) for d in newest["drafts"]] == [(2, [{"slot": A, "labels": ["fill 8 to 9"]}])]
+
+
+def test_a_run_after_the_opening_is_never_compared_with_a_test_plan_from_before_it(conn, page_conn):  # noqa: F811
+    """#272 review: a pre-opening run is a test run, hidden on the dashboard, so the run page doesn't use its
+    plan as the first draft's baseline. A pre-opening run's own page keeps its old baseline."""
+    open_books(conn)
+    earlier = run_at(conn, OPENED - timedelta(days=3), status="submitted", plan={"slots": [
+        {"slot": A, "fill_to": 8, "sale_price": "2.50"}]})
+    test = run_at(conn, OPENED - timedelta(days=1))
+    step(conn, test, 1, "tool_call", desired(**{A: {"fill_to": 8, "sale_price": "2.75"}}), tool="preview_desired_state")
+    run = run_at(conn, NOW - timedelta(minutes=5))
+    step(conn, run, 1, "tool_call", desired(**{A: {"fill_to": 8, "sale_price": "2.75"}}), tool="preview_desired_state")
+    data = run_page.read(page_conn, run, NOW)
+    assert not any("$2.50 to $2.75" in label for c in data["drafts"][0]["changes"] for label in c["labels"])
+    before = run_page.read(page_conn, test, NOW)
+    assert before["drafts"][0]["changes"] == [{"slot": A, "labels": ["$2.50 to $2.75"]}]
+    assert earlier

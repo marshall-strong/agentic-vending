@@ -2081,7 +2081,22 @@ def test_the_halted_banner_reports_the_switch_as_it_is_now(conn, page_conn, open
 
 # --- #272: every run before the real opening is a test once it has passed -----------------------
 
-def test_after_the_opening_runs_before_it_are_hidden_whatever_their_mode(conn, page_conn, monkeypatch):
+DEPLOYED_SCHEDULE = {"AGENT_SCHEDULE_MODE": "live", "AGENT_SCHEDULE": "wed 14:00-22:00,thu 12:00-20:00",
+                     "AGENT_SCHEDULE_FROM": "2026-12-02"}
+
+
+@pytest.fixture
+def deployed_schedule(monkeypatch):
+    """The schedule settings the Container App runs with (docs/deploy.md), whatever a developer's `.env` says."""
+    from vending import settings
+
+    monkeypatch.setattr(settings, "_FILE", {k: v for k, v in settings._FILE.items() if k not in DEPLOYED_SCHEDULE})
+    for name, value in DEPLOYED_SCHEDULE.items():
+        monkeypatch.setenv(name, value)
+
+
+def test_after_the_opening_runs_before_it_are_hidden_whatever_their_mode(conn, page_conn, monkeypatch,
+                                                                       deployed_schedule):
     from vending import agent_schedule
 
     opened = MONDAY - timedelta(days=1)
@@ -2091,25 +2106,28 @@ def test_after_the_opening_runs_before_it_are_hidden_whatever_their_mode(conn, p
     agent_runs.finish(conn, early, "submitted", plan=plan({"slot": TEST_SLOTS[0], "keep": True}))
     conn.execute("insert into agent_runs (mode, started_at, finished_at, status) values ('dry-run', %s, %s, 'failed')",
                  (opened - timedelta(days=2), opened - timedelta(days=2)))
-    first = datetime(2026, 12, 3, 17, tzinfo=timezone.utc)       # Thu 3 Dec, 12:00 PM ET
-    syncs = {"agent_schedule": {"mode": "live", "next_at": first.isoformat(), "last": None}}
-    snap = dashboard.snapshot(page_conn, MONDAY, syncs=syncs)
+    snap = dashboard.snapshot(page_conn, MONDAY)
     assert snap["status"]["latest_run"] is None and snap["status"]["last_finished"] is None
     assert snap["runs"]["data"] == [] and snap["runs"]["hidden_tests"]["runs"] == 2
     assert snap["plan"]["data"] is None                         # the test run's plan isn't the next restock
     agent = status_cells(snap)[0]
-    assert "No live run yet" in agent and "next scheduled run" in agent and "Thu 3 Dec, 12:00 PM ET" in agent
+    # The deployed schedule's first time, Wed 2 Dec, is before the start, so it is a dry run (#272 review).
+    assert "No live run yet" in agent and "first live run" in agent and "Thu 3 Dec, 12:00 PM ET" in agent
+    assert "dry run" in agent and "Wed 2 Dec, 2:00 PM ET" in agent
     assert f"run #{early}" not in agent
     assert "2 test runs and 0 test purchases from before the opening" in dashboard.render(snap)
 
-    # Without the worker's /health, the hint comes from this machine's schedule settings, or isn't given.
-    monkeypatch.setattr(agent_schedule, "schedule", lambda: agent_schedule.Schedule(
-        "live", (agent_schedule.Entry(3, datetime.min.time().replace(hour=12), datetime.min.time().replace(hour=20)),),
-        datetime(2026, 12, 3).date()))
-    assert "Thu 3 Dec, 12:00 PM ET" in status_cells(dashboard.snapshot(page_conn, MONDAY))[0]
+    # The worker's own next time is the same rehearsal: the page still names the first live run.
+    wed = datetime(2026, 12, 2, 19, tzinfo=timezone.utc)
+    syncs = {"agent_schedule": {"mode": "live", "setting": "live", "next_at": wed.isoformat(), "last": None}}
+    agent = status_cells(dashboard.snapshot(page_conn, MONDAY, syncs=syncs))[0]
+    assert "first live run" in agent and "Thu 3 Dec, 12:00 PM ET" in agent and "Wed 2 Dec, 2:00 PM ET" in agent
+    # With no readable settings, the worker's time alone, marked a dry run; with neither, no time at all.
     monkeypatch.setattr(agent_schedule, "schedule", lambda: None)
+    agent = status_cells(dashboard.snapshot(page_conn, MONDAY, syncs=syncs))[0]
+    assert "Wed 2 Dec, 2:00 PM ET" in agent and "dry run" in agent and "first live run" not in agent
     agent = status_cells(dashboard.snapshot(page_conn, MONDAY))[0]
-    assert "No live run yet" in agent and "next scheduled run" not in agent
+    assert "No live run yet" in agent and "PM ET" not in agent
 
     # The first run after the opening is the latest run, and the one before it isn't compared against.
     live = _live_run(conn)
@@ -2119,6 +2137,30 @@ def test_after_the_opening_runs_before_it_are_hidden_whatever_their_mode(conn, p
     assert [r["id"] for r in snap["runs"]["data"]] == [live] and not snap["runs"]["data"][0]["compared"]
     assert snap["plan"]["data"]["run"]["id"] == live and snap["plan"]["data"]["previous_run"] is None
     assert "No live run yet" not in status_cells(snap)[0]
+
+
+def test_only_the_real_opening_hides_runs_and_rehearsals(conn, page_conn):
+    """#272 review: the 11 Nov test opening never hides a run; the cutoff is `ledger.real_opening`, as dev spend's."""
+    conn.execute("insert into ledger_entries (id, at, kind, amount_cents, detail, recorded_by)"
+                 " values (%s, %s, 'opening', 60000, %s, 'tester')",
+                 (ledger.TEST_OPENING_ID, datetime(2026, 11, 11, 17, tzinfo=timezone.utc), ledger.TEST_OPENING_DETAIL))
+    early = conn.execute("insert into agent_runs (mode, started_at, finished_at, status)"
+                         " values ('live', %s, %s, 'submitted') returning id",
+                         (MONDAY, MONDAY)).fetchone()[0]          # 9 Nov, before the test opening
+    snap = dashboard.snapshot(page_conn, datetime(2026, 11, 13, 17, tzinfo=timezone.utc))
+    assert snap["status"]["latest_run"]["id"] == early and [r["id"] for r in snap["runs"]["data"]] == [early]
+
+
+def test_a_locked_development_spend_table_costs_only_its_section(conn, page_conn, schema_url):
+    """#272 review: the dev-spend read is optional. A lock on its table must not take the page down."""
+    ledger.record(conn, "opening", 60000, "opening capital", "test", at=MONDAY - timedelta(days=1))
+    page_conn.execute("set lock_timeout = '5s'")          # the old, unisolated read failed the snapshot here
+    with psycopg.connect(schema_url[0], options=f"-c search_path={schema_url[1]}") as locker:
+        locker.execute("lock table development_spend in access exclusive mode")
+        snap = dashboard.snapshot(page_conn, MONDAY)
+    assert not snap["development_spend"]["ok"] and snap["runs"]["ok"] and snap["money"]["ok"]
+    page = dashboard.render(snap)
+    assert "Development spend isn't available" in page and '<section id="money">' in page
 
 
 def test_before_the_opening_the_agent_cell_still_says_no_run_recorded(conn, page_conn):

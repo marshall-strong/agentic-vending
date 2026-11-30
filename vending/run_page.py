@@ -49,7 +49,7 @@ import psycopg
 from psycopg import sql
 from psycopg.types.json import set_json_loads
 
-from vending import agent_runs, dashboard, report_card
+from vending import agent_runs, dashboard, dev_spend, report_card
 from vending import stock as stock_mod
 from vending.harness import DEFAULT_RUN_CAP_CENTS
 from vending.replay.deciders import MAX_FILL
@@ -138,10 +138,18 @@ def _read(conn: psycopg.Connection, run_id: int, now: datetime, public: bool, af
         baseline = dashboard._rows(conn, f"select {STEP_COLUMNS} from agent_steps where run_id = %s and tool = %s"
                                          " and kind = 'tool_call' and id <= %s order by id desc limit 1",
                                    (run_id, PREVIEW, after))[0]
+    # A run from the real opening on is never compared with a test run's plan from before it (#272), as on the
+    # dashboard; a run before the opening keeps its old baseline.
+    try:
+        real = dashboard._guarded(conn, lambda: dev_spend.opening_at(conn))
+    except dashboard.Missing:
+        real = None
+    cutoff = real if real is not None and real <= run["started_at"] else None
     previous = None if baseline is not None else dashboard._optional(
         conn, "select plan from agent_runs where mode = 'live' and plan is not null"
-              " and (started_at, id) < (%s, %s) order by started_at desc, id desc limit 1",
-        (run["started_at"], run_id))
+              " and (started_at, id) < (%s, %s) and (%s::timestamptz is null or started_at >= %s)"
+              " order by started_at desc, id desc limit 1",
+        (run["started_at"], run_id, cutoff, cutoff))
     plan = run.pop("plan")
     run["steps"] = steps
     run["stale"] = run["status"] == "running" and now - run["started_at"] > dashboard.STALE_RUN

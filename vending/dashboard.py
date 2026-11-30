@@ -261,15 +261,17 @@ def _run_detail(public: bool, alias: str | None = None) -> sql.Composable:
     return sql.SQL("{} as detail").format(public_run_detail(status, detail) if public else detail)
 
 
-def _status(conn: psycopg.Connection, now: datetime, opening: datetime | None, public: bool = False) -> dict:
+def _status(conn: psycopg.Connection, now: datetime, opening: datetime | None, public: bool = False,
+            runs_since: datetime | None = None) -> dict:
     """The halt switch, the latest live run and the last tool call. `opening` is the ledger's opening once it has
-    passed (else None): from then on every run that started before it is a test run (#272), so none of the run
-    reads here can name one, whatever its mode."""
+    passed (else None), for the tool calls. `runs_since` is the real opening (`ledger.real_opening`, never the
+    11 Nov test opening) once it has passed: from then on every run that started before it is a test run (#272),
+    so none of the run reads here can name one, whatever its mode."""
     flag = _optional(conn, "select value, updated_at, updated_by from config where key = 'halted'")
     # Fails closed like `vending.config.is_halted`: anything but JSON false is halted.
     halted = flag is None or flag["value"] is not False
     live = sql.SQL("mode = 'live' and started_at <= %s and (%s::timestamptz is null or started_at >= %s)")
-    window = (now, opening, opening)
+    window = (now, runs_since, runs_since)
     run = _optional(conn, sql.SQL("select id, started_at, finished_at, mode, model, status, {}, cost_usd"
                                   " from agent_runs where {}"
                                   " order by started_at desc, id desc limit 1").format(_run_detail(public), live),
@@ -1049,7 +1051,7 @@ MEANT_LIVE_SKIP = ("s.outcome = 'skipped' and (s.detail like 'Run as a dry run, 
 LIVE_MISSED_ROW = ("(s.outcome = 'missed' and (s.detail like 'LIVE RUN MISSED:%%' or s.detail like 'DRY RUN MISSED:%%'))"
                    " or (s.outcome = 'failed' and s.detail like 'MODEL KEY REFUSED:%%')")
 SCHEDULED_COLUMNS = ("s.due_at, s.latest_at, s.kind, s.mode, s.claimed_at, s.outcome, s.run_id,"
-                     " r.status as agent_status,"
+                     " r.status as agent_status, coalesce(r.started_at, s.started_at) as started_at,"
                      " coalesce(r.request_id, (select p.request_id from purchase_submissions p"
                      "  where p.schedule_due = s.due_at and p.status = 'accepted' order by p.id desc limit 1))"
                      " as request_id,"
@@ -1081,24 +1083,44 @@ CATALOG_REQUESTS_SQL = ("select id, requested_at, name, size, status, sku, decis
                         " from product_requests order by requested_at desc, id desc")
 
 
-def _next_scheduled_run(now: datetime, syncs: dict | None) -> datetime | None:
-    """When the next scheduled agent run is due, for the status bar's "No live run yet" (#272): the worker's own
-    `next_at` when it serves the page, else worked out from this machine's schedule settings (`AGENT_SCHEDULE`,
-    `AGENT_SCHEDULE_FROM`, `AGENT_SCHEDULE_MODE`). None when the schedule is off, a setting is wrong, or neither
-    can be read."""
+# How many scheduled times the hint looks through for the first one that can go live.
+NEXT_RUNS_LOOKED_AT = 64
+
+
+def _next_scheduled_run(now: datetime, syncs: dict | None) -> dict | None:
+    """For the status bar's "No live run yet" (#272): `live`, the first scheduled time that can run live, and `dry`,
+    the next time if it comes before that and must be a dry run (either None). From this machine's schedule
+    settings (`AGENT_SCHEDULE_MODE`, `AGENT_SCHEDULE`, `AGENT_SCHEDULE_FROM`) when they read, else from the worker's
+    own `next_at`. A time runs live only if the mode is live and the time is from the competition's start
+    (`agent_schedule.may_go_live`, the worker's own check). None when nothing can be read or the schedule is off."""
+    try:
+        sched = agent_schedule.schedule()
+    except Exception:   # noqa: BLE001 - a wrong setting only costs the hint; Needs attention names it
+        sched = None
+    if sched is not None:
+        live = dry = None
+        at = agent_schedule.next_time(sched, now)
+        for _ in range(NEXT_RUNS_LOOKED_AT):
+            if sched.mode == "live" and agent_schedule.may_go_live(at):
+                live = at
+                break
+            dry = dry or at
+            if sched.mode != "live":
+                break
+            at = agent_schedule.next_time(sched, at)
+        return {"live": live, "dry": dry}
     schedule = (syncs or {}).get("agent_schedule")
     if isinstance(schedule, dict) and isinstance(schedule.get("next_at"), str):
         try:
             at = datetime.fromisoformat(schedule["next_at"])
         except ValueError:
-            at = None
-        if at is not None and at.tzinfo is not None:
-            return at
-    try:
-        sched = agent_schedule.schedule()
-        return agent_schedule.next_time(sched, now) if sched is not None else None
-    except Exception:   # noqa: BLE001 - a wrong setting only costs the hint; Needs attention names it
-        return None
+            return None
+        if at.tzinfo is None:
+            return None
+        if schedule.get("setting") == "live" and agent_schedule.may_go_live(at):
+            return {"live": at, "dry": None}
+        return {"live": None, "dry": at}
+    return None
 
 
 def _catalog_counts(catalog: dict) -> dict:
@@ -1152,6 +1174,13 @@ def _development_spend(conn: psycopg.Connection, now: datetime) -> dict:
     report = dev_spend.weekly(conn, now)
     totals = report.totals
     after = sum((b.after_opening_test_cents for b in report.buckets), Fraction(0))
+    unconfirmed = totals.unconfirmed_cents + sum((b.after_opening_test_unconfirmed_cents for b in report.buckets),
+                                                 Fraction(0))
+    # The first day with a charge in the total: development's first, else the first test call after the opening.
+    days = [d for d in (report.first_spend_date, *(r.first_at.astimezone(dev_spend.EASTERN).date()
+                                                   for r in report.runs if r.after_opening and r.total_cents))
+            if d is not None]
+    first = min(days) if days else None
     return {"opened": opened is not None and opened <= now,
             "to_opening": _money(ledger.money(totals.total_cents)),
             "after_opening": _money(ledger.money(after)) if after else None,
@@ -1159,9 +1188,9 @@ def _development_spend(conn: psycopg.Connection, now: datetime) -> dict:
             "cap": _money(ledger.money(report.cap_cents)),
             "categories": {name: dev_spend.usd(totals.by_category.get(name, 0))
                            for name in dev_spend.CATEGORIES},
-            "unconfirmed": dev_spend.usd(totals.unconfirmed_cents) if totals.unconfirmed_cents else None,
+            "unconfirmed": dev_spend.usd(unconfirmed) if unconfirmed else None,
             "over_cap": totals.total_cents + after > report.cap_cents,
-            "since": report.first_spend_date.strftime("%d %b %Y").lstrip("0") if report.first_spend_date else None}
+            "since": first.strftime("%d %b %Y").lstrip("0") if first else None}
 
 
 def _snapshot(conn: psycopg.Connection, now: datetime, public: bool = False,
@@ -1175,12 +1204,16 @@ def _snapshot(conn: psycopg.Connection, now: datetime, public: bool = False,
     except Missing:
         opening = None   # A partial migration cannot establish the live boundary.
     live_since = opening if opening is not None and opening <= now else None
+    # Runs and scheduled runs are cut at the real opening (`ledger.real_opening`, never the 11 Nov test
+    # opening), the cutoff development spend uses too, so the two always agree (#272).
+    real = _guarded(conn, lambda: dev_spend.opening_at(conn))
+    runs_since = real if real is not None and real <= now else None
     purchases = _panel(lambda: _purchase_rows(conn, live_since, now))
     # Runs the live page leaves out as tests: before the opening, dry runs and replays; once it has
     # passed, every run that started before it, whatever its mode (#272: the 12 Nov live test purchase too).
-    if live_since:
+    if runs_since:
         model_test_count = _optional(conn, "select count(*) as n from agent_runs where started_at < %s",
-                                     (live_since,))
+                                     (runs_since,))
     else:
         model_test_count = _optional(conn, "select count(*) as n from agent_runs where mode in ('dry-run', 'replay')"
                                            " and started_at <= %s", (now,))
@@ -1197,9 +1230,9 @@ def _snapshot(conn: psycopg.Connection, now: datetime, public: bool = False,
         "as_of": now,
         "ours": ours,
         "wildcard": _wildcard(conn, slots),
-        "status": _status(conn, now, live_since, public),
-        "plan": _panel(lambda: _plan(conn, slots, now, assignment_at, since=live_since)),
-        "runs": _panel(lambda: _runs(conn, now, _tags(conn, now), slots, public=public, since=live_since)),
+        "status": _status(conn, now, live_since, public, runs_since),
+        "plan": _panel(lambda: _plan(conn, slots, now, assignment_at, since=runs_since)),
+        "runs": _panel(lambda: _runs(conn, now, _tags(conn, now), slots, public=public, since=runs_since)),
         "activity": _panel(lambda: _rows(
             conn, f"select id, at, kind, tool, outcome, detail, arguments from action_log where {ACTIVITY_VISIBLE}"
                   " order by at desc, id desc limit %s", (now, live_since, list(PRE_OPENING_WRITES), ACTIVITY_ROWS))),
@@ -1212,7 +1245,8 @@ def _snapshot(conn: psycopg.Connection, now: datetime, public: bool = False,
         "spend": spend,
         "visits": _panel(lambda: _isolated(conn, lambda: visits.counts(conn, now))),
         "money": _panel(lambda: _money_panel(conn, now)),
-        "development_spend": _panel(lambda: _guarded(conn, lambda: _development_spend(conn, now))),
+        # Optional and isolated: a slow or locked spend table costs this section, never the page (#272 review).
+        "development_spend": _panel(lambda: _isolated(conn, lambda: _development_spend(conn, now))),
         "leaderboards": _panel(lambda: _isolated(conn, lambda: leaderboards.read(conn, now))),
         "report_cards": cards,
         "incidents": _panel(lambda: _isolated(conn, lambda: report_card.incidents(
@@ -1242,9 +1276,11 @@ def _snapshot(conn: psycopg.Connection, now: datetime, public: bool = False,
     # The ledger-opening boundary the failure banner applies to run and tracking alerts: a failure
     # from before the opening is development spend, not a competition incident. None until it opens.
     snap["opened_at"] = live_since
+    # Where runs and scheduled runs are cut: the real opening once it has passed (#272).
+    snap["runs_since"] = runs_since
     # Read only when the status bar says "No live run yet", so no other page depends on this machine's settings.
     snap["next_scheduled_run"] = (_next_scheduled_run(now, syncs)
-                                  if live_since is not None and snap["status"]["latest_run"] is None else None)
+                                  if runs_since is not None and snap["status"]["latest_run"] is None else None)
     snap["key_dates"] = key_dates.panel(conn, now, opening, slots, snap["catalog_counts"], lock,
                                         lambda read: _isolated(conn, read))
     if before_lock:
@@ -1366,7 +1402,7 @@ def attention(snap: dict) -> list[dict]:
 
     if (failing := _failing_syncs(snap.get("syncs"), now)) is not None:
         add("bad", failing)
-    for scheduled in _scheduled_runs(snap.get("scheduled_runs"), snap.get("syncs"), now, snap.get("opened_at")):
+    for scheduled in _scheduled_runs(snap.get("scheduled_runs"), snap.get("syncs"), now, snap.get("runs_since")):
         add(*scheduled)
     for line in _price_check_lines(snap.get("price_checks")):
         add(*line)
@@ -1649,11 +1685,13 @@ SCHEDULED_PROBLEMS = ("failed", "missed", "halted")
 
 
 def _before_opening(row: dict, opened: datetime | None) -> bool:
-    """Whether a scheduled row was due before the ledger's opening (`opened`, None until it has passed): a
-    rehearsal in development, not the competition, so its failure, miss, halt or dry-run downgrade doesn't count
-    toward the verdict (#272), the failure banner's rule (`build_alerts`)."""
-    due = row.get("due_at")
-    return opened is not None and isinstance(due, datetime) and due < opened
+    """Whether a scheduled row is from before the real opening (`opened`, None until it has passed): a rehearsal
+    in development, not the competition, so its failure, miss, halt or dry-run downgrade doesn't count toward the
+    verdict (#272), the failure banner's rule (`build_alerts`). A run that started is placed by when it started
+    (its agent run's start, else the schedule's); only a time that never started goes by when it was due."""
+    started = row.get("started_at")
+    at = started if isinstance(started, datetime) else row.get("due_at")
+    return opened is not None and isinstance(at, datetime) and at < opened
 
 
 def _scheduled_line(row: dict, now: datetime, opened: datetime | None = None) -> tuple[str, str] | None:
@@ -2548,11 +2586,18 @@ def _status_bar(snap: dict, items: list[dict] | None = None, charts: dict[str, s
         switched = _switched("halt switched off", s["halt_changed_at"], s["halt_changed_by"], now)
         switch = "writes allowed" + (f" &middot; {switched}" if switched else "")
     run = s["latest_run"]
-    if run is None and snap.get("opened_at") is not None:
-        # The opening has passed and no run has started since: every run before it was a test (#272).
-        first = snap.get("next_scheduled_run")
-        ran = "No live run yet" + (f' &middot; next scheduled run {_time(first, "etday")}'
-                                   if isinstance(first, datetime) else "")
+    if run is None and snap.get("runs_since") is not None:
+        # The real opening has passed and no run has started since: every run before it was a test (#272).
+        # Name the first scheduled run that can go live, and a dry run that comes before it.
+        nxt = snap.get("next_scheduled_run") or {}
+        live, dry = nxt.get("live"), nxt.get("dry")
+        ran = "No live run yet"
+        if isinstance(live, datetime):
+            ran += f' &middot; first live run {_time(live, "etday")}'
+            if isinstance(dry, datetime) and dry < live:
+                ran += f' (dry run {_time(dry, "etday")})'
+        elif isinstance(dry, datetime):
+            ran += f' &middot; next scheduled run {_time(dry, "etday")} (dry run)'
     elif run is None:
         ran = "no run recorded yet"
     elif run.get("stale"):
