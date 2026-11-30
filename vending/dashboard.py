@@ -1087,25 +1087,41 @@ CATALOG_REQUESTS_SQL = ("select id, requested_at, name, size, status, sku, decis
 NEXT_RUNS_LOOKED_AT = 64
 
 
-def _next_scheduled_run(now: datetime, syncs: dict | None) -> dict | None:
+def _database_mode(conn: psycopg.Connection) -> str | None:
+    """The database's `agent_schedule_mode` as the worker reads it (`agent_schedule.database_mode`), or None when it
+    can't be read."""
+    try:
+        return _isolated(conn, lambda: agent_schedule.database_mode(conn))
+    except (Missing, Unavailable):
+        return None
+
+
+def _next_scheduled_run(now: datetime, syncs: dict | None, db_mode: str | None) -> dict | None:
     """For the status bar's "No live run yet" (#272): `live`, the first scheduled time that can run live, and `dry`,
     the next time if it comes before that and must be a dry run (either None). From this machine's schedule
     settings (`AGENT_SCHEDULE_MODE`, `AGENT_SCHEDULE`, `AGENT_SCHEDULE_FROM`) when they read, else from the worker's
-    own `next_at`. A time runs live only if the mode is live and the time is from the competition's start
-    (`agent_schedule.may_go_live`, the worker's own check). None when nothing can be read or the schedule is off."""
+    own `next_at`. The mode is the lower of that setting and the database's `agent_schedule_mode` (`db_mode`), as
+    the worker decides it. A time runs live only if that mode is live and the time is from the competition's start
+    (`agent_schedule.may_go_live`, the worker's own check). None when nothing can be read, the database's mode
+    can't be read, or the schedule is off."""
+    if db_mode is None:
+        return None
     try:
         sched = agent_schedule.schedule()
     except Exception:   # noqa: BLE001 - a wrong setting only costs the hint; Needs attention names it
         sched = None
     if sched is not None:
+        mode = agent_schedule.lower(sched.mode, db_mode)
+        if mode == "off":
+            return None
         live = dry = None
         at = agent_schedule.next_time(sched, now)
         for _ in range(NEXT_RUNS_LOOKED_AT):
-            if sched.mode == "live" and agent_schedule.may_go_live(at):
+            if mode == "live" and agent_schedule.may_go_live(at):
                 live = at
                 break
             dry = dry or at
-            if sched.mode != "live":
+            if mode != "live":
                 break
             at = agent_schedule.next_time(sched, at)
         return {"live": live, "dry": dry}
@@ -1117,7 +1133,11 @@ def _next_scheduled_run(now: datetime, syncs: dict | None) -> dict | None:
             return None
         if at.tzinfo is None:
             return None
-        if schedule.get("setting") == "live" and agent_schedule.may_go_live(at):
+        setting = schedule.get("setting")
+        mode = agent_schedule.lower(setting if isinstance(setting, str) else "off", db_mode)
+        if mode == "off":
+            return None
+        if mode == "live" and agent_schedule.may_go_live(at):
             return {"live": at, "dry": None}
         return {"live": None, "dry": at}
     return None
@@ -1279,7 +1299,7 @@ def _snapshot(conn: psycopg.Connection, now: datetime, public: bool = False,
     # Where runs and scheduled runs are cut: the real opening once it has passed (#272).
     snap["runs_since"] = runs_since
     # Read only when the status bar says "No live run yet", so no other page depends on this machine's settings.
-    snap["next_scheduled_run"] = (_next_scheduled_run(now, syncs)
+    snap["next_scheduled_run"] = (_next_scheduled_run(now, syncs, _database_mode(conn))
                                   if runs_since is not None and snap["status"]["latest_run"] is None else None)
     snap["key_dates"] = key_dates.panel(conn, now, opening, slots, snap["catalog_counts"], lock,
                                         lambda read: _isolated(conn, read))

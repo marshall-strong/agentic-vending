@@ -2097,10 +2097,11 @@ def deployed_schedule(monkeypatch):
 
 def test_after_the_opening_runs_before_it_are_hidden_whatever_their_mode(conn, page_conn, monkeypatch,
                                                                        deployed_schedule):
-    from vending import agent_schedule
+    from vending import agent_schedule, config
 
     opened = MONDAY - timedelta(days=1)
     ledger.record(conn, "opening", 60000, "opening capital", "test", at=opened)
+    config.set_value(conn, agent_schedule.DB_MODE_KEY, "live", "test")      # as deployed: both switches live
     early = conn.execute("insert into agent_runs (mode, started_at) values ('live', %s) returning id",
                          (opened - timedelta(days=3),)).fetchone()[0]
     agent_runs.finish(conn, early, "submitted", plan=plan({"slot": TEST_SLOTS[0], "keep": True}))
@@ -2122,6 +2123,18 @@ def test_after_the_opening_runs_before_it_are_hidden_whatever_their_mode(conn, p
     syncs = {"agent_schedule": {"mode": "live", "setting": "live", "next_at": wed.isoformat(), "last": None}}
     agent = status_cells(dashboard.snapshot(page_conn, MONDAY, syncs=syncs))[0]
     assert "first live run" in agent and "Thu 3 Dec, 12:00 PM ET" in agent and "Wed 2 Dec, 2:00 PM ET" in agent
+    # The database's switch counts too, as the worker reads it (#272 verification): dry-run promises no live run,
+    # off names no time; from either source.
+    config.set_value(conn, agent_schedule.DB_MODE_KEY, "dry-run", "test")
+    for agent in (status_cells(dashboard.snapshot(page_conn, MONDAY))[0],
+                  status_cells(dashboard.snapshot(page_conn, MONDAY, syncs=syncs))[0]):
+        assert "No live run yet" in agent and "first live run" not in agent
+        assert "dry run" in agent and "Wed 2 Dec, 2:00 PM ET" in agent
+    config.set_value(conn, agent_schedule.DB_MODE_KEY, "off", "test")
+    for agent in (status_cells(dashboard.snapshot(page_conn, MONDAY))[0],
+                  status_cells(dashboard.snapshot(page_conn, MONDAY, syncs=syncs))[0]):
+        assert "No live run yet" in agent and "PM ET" not in agent
+    config.set_value(conn, agent_schedule.DB_MODE_KEY, "live", "test")
     # With no readable settings, the worker's time alone, marked a dry run; with neither, no time at all.
     monkeypatch.setattr(agent_schedule, "schedule", lambda: None)
     agent = status_cells(dashboard.snapshot(page_conn, MONDAY, syncs=syncs))[0]
