@@ -181,9 +181,15 @@ to 500 characters) and `lines`, one per slot.
   Our only alternates are other drinks: the fill's substitutes (`fill_substitutes`,
   `python -m vending.alternates`) and a slot's `backup` drink the agent names. Each is sent as
   a full `PurchaseChoice` (`sku`, `store`, `packs`, `units_per_pack`, `max_price_per_pack`,
-  `sale_price`, `change_product`, and `url` for Amazon) from that drink's own sourcing row. As
-  a last check, the client and the submit refuse to send a body with a same-SKU alternate
-  (`same_sku_alternate`), before the attempt is saved and before any byte is written.
+  `sale_price`, `change_product`, and `url` for Amazon) from that drink's own sourcing row.
+- **Every body is checked against the schema before it is sent.** `vending.purchase_schema`
+  encodes `PurchaseRequestCreate` from `bridge-openapi-2026-11-20.json` (lengths: SKU 64, URL
+  2,083, pack description 100, slot 8, note 500; the store names; packs 1-20, units per pack
+  1-60, back-stock units 1-200, at most 40 lines; the money ranges; no extra fields). A test
+  checks the rules against the file. The planner drops a backup whose choice wouldn't fit
+  (`alternate_dropped`). The submit, before the attempt is saved, and the client, before any
+  byte is written, refuse a body that wouldn't fit (`purchase_body_invalid`) or that has a
+  same-SKU alternate (`same_sku_alternate`), checked as the JSON that would be sent.
 - **`change_product` must be `true` exactly when the choice isn't what the slot holds now.**
   An empty slot accepts either.
 - **Every line is checked at once.** A `422 invalid_lines` lists every problem, each with

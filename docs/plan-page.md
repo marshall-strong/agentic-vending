@@ -88,8 +88,9 @@ table's alternate row is never sent: the planner drops it and the preview warns 
   a week old; a price over its max (the lower of its row's and the one stored); a pooled line; a drink not active
   in the catalog; a slot with units in it (a substitute goes only into an empty slot); a column capacity that
   isn't known, or one it doesn't fit; the wildcard's backup being another slot's drink, or another slot's backup
-  being the wildcard's drink; a drink that already backs 2 lines; a price floor above the slot's price; a store
-  past its cutoff (`planner._judge_backup`).
+  being the wildcard's drink or backup; a drink that already backs 2 lines; a price floor above the slot's price;
+  an in-store store past its cutoff; a choice off the bridge's schema; a worst case the fill can't afford within
+  the $400 cap and the floor (`planner._judge_backup`, `planner._settle_backups`).
 - The shopping list names the substitute drink, "only if" the line's drink is unavailable at its store.
 - A stored substitute replaces the table's alternate row. Without one, the line has no alternate.
 

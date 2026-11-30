@@ -9,9 +9,12 @@ from datetime import timedelta
 import pytest
 
 from tests.test_planner import (
-    CONFIG, EMPTY_17, PICKLE, SPRITE, TUESDAY, codes, current, desired, line, pickle_17,
+    CATALOG, COKE, CONFIG, EMPTY_17, FRIDAY_MIDNIGHT, PICKLE, SPRITE, THURSDAY_NOON, TUESDAY, codes, current, desired,
+    line, pickle_17,
 )
-from vending.planner import ALTERNATE_DROPPED, DesiredSlot, PurchaseOption, SlotState, plan_restock
+from vending.planner import (
+    ALTERNATE_DROPPED, CatalogProduct, DesiredSlot, PurchaseOption, SlotState, Sourcing, plan_restock,
+)
 
 SPRITE_BACKUP = PurchaseOption("Walmart", 12, "6.00", expected_price_per_pack="5.00", sku=SPRITE)
 
@@ -70,6 +73,78 @@ def test_a_backup_that_cant_be_used_is_dropped_not_refused(case, slots, backup, 
     assert codes(p) == [], p.refusals
     assert line(p, "17").purchase.alternate is None
     assert any("slot 17:" in w and why in w for w in p.warnings), p.warnings
+
+
+# --- Second review of #273 -------------------------------------------------------------------------------------
+
+def test_a_backup_off_the_bridges_schema_is_dropped():
+    """A checked row's link over the bridge's 2,083 characters, or a 65-character SKU, passed the planner and failed
+    the bridge's schema (`PurchaseChoice`)."""
+    long_url = replace(SPRITE_BACKUP, url="https://www.walmart.com/ip/" + "a" * 2100)
+    p = plan_restock(current(slots=EMPTY_17), desired(with_backup(pickle_17(), long_url)), CONFIG, TUESDAY)
+    assert codes(p) == [] and line(p, "17").purchase.alternate is None
+    assert warned(p, "17", "doesn't fit the bridge's schema") and warned(p, "17", "url")
+    long_sku = "X" * 65
+    state = replace(current(slots=EMPTY_17), catalog=(*CATALOG, CatalogProduct(long_sku)))
+    config = replace(CONFIG, capacity_overrides={**CONFIG.capacity_overrides, long_sku: 10})
+    p = plan_restock(state, desired(with_backup(pickle_17(), replace(SPRITE_BACKUP, sku=long_sku))), config, TUESDAY)
+    assert codes(p) == [] and line(p, "17").purchase.alternate is None and warned(p, "17", "sku isn't text")
+
+
+CHEAP = Sourcing(PICKLE, PurchaseOption("BJs", 12, "15.00", expected_price_per_pack="14.00"))
+DEAR = PurchaseOption("Walmart", 12, "30.00", expected_price_per_pack="25.00", sku=SPRITE)
+
+
+def test_a_backup_never_turns_an_affordable_order_into_a_refusal():
+    """$70.00 spendable and the $53.00 floor: a $15.00 primary fits, and a $30.00 backup would leave $40.00. The
+    backup is dropped, the order goes, and the hash is the primary-only plan's."""
+    alone = plan_restock(current(slots=EMPTY_17, balance=7000), desired(pickle_17(), sourcing=[CHEAP]), CONFIG,
+                         TUESDAY)
+    p = plan_restock(current(slots=EMPTY_17, balance=7000), desired(with_backup(pickle_17(), DEAR), sourcing=[CHEAP]),
+                     CONFIG, TUESDAY)
+    assert alone.ok and p.ok, p.refusals
+    assert line(p, "17").purchase.alternate is None and warned(p, "17", "worst case over what it may spend")
+    assert p.plan_hash == alone.plan_hash and p.cost.max_cents == 1500
+    # With room for it, it stays.
+    p = plan_restock(current(slots=EMPTY_17, balance=9000), desired(with_backup(pickle_17(), DEAR), sourcing=[CHEAP]),
+                     CONFIG, TUESDAY)
+    assert p.ok and line(p, "17").purchase.alternate.sku == SPRITE and p.cost.max_cents == 3000
+
+
+def test_backups_are_kept_in_slot_order_while_they_fit_and_a_cap_drops_them_too():
+    empty = {s: SlotState(s, None, None, 0, None) for s in ("17", "18")}
+    slots = [with_backup(DesiredSlot(s, product=PICKLE, sale_price="3.00", fill_to=6), DEAR) for s in ("17", "18")]
+    # $30.00 + $15.00 = $45.00 leaves $55.00 of $100.00; both backups ($60.00) would leave $40.00.
+    p = plan_restock(current(slots=empty, balance=10000), desired(*slots, sourcing=[CHEAP]), CONFIG, TUESDAY)
+    assert p.ok and [line(p, s).purchase.alternate is not None for s in ("17", "18")] == [True, False]
+    # The fill's own cap on the purchases (`max_purchases_cents`) drops a backup the same way.
+    capped = replace(CONFIG, max_purchases_cents=4000)
+    p = plan_restock(current(slots=empty), desired(*slots, sourcing=[CHEAP]), capped, TUESDAY)
+    assert p.ok and p.cost.max_cents == 3000 and warned(p, "18", "over what it may spend")
+    assert line(p, "17").purchase.alternate is None and warned(p, "17", "over what it may spend")
+
+
+def test_the_wildcards_backup_is_in_no_other_slot():
+    """Second review: two empty slots could name the same backup when one is the wildcard."""
+    empty = {s: SlotState(s, None, None, 0, None) for s in ("17", "18")}
+    slots = [with_backup(DesiredSlot("17", product=PICKLE, sale_price="3.00", fill_to=6)),
+             with_backup(DesiredSlot("18", product=COKE, sale_price="3.00", fill_to=6))]
+    p = plan_restock(current(slots=empty), desired(*slots), replace(CONFIG, wildcard_slot="17"), TUESDAY)
+    assert codes(p) == [], p.refusals
+    assert line(p, "17").purchase.alternate.sku == SPRITE and line(p, "18").purchase.alternate is None
+    assert warned(p, "18", "the wildcard's backup (slot 17)")
+
+
+def test_a_backup_follows_the_primaries_cutoff_policy():
+    """Past the Amazon cutoff a primary only warns, so an Amazon backup is kept (with the warning); past an in-store
+    cutoff a primary is refused, so an in-store backup is dropped."""
+    amazon = PurchaseOption("Amazon", 12, "6.00", url="https://www.amazon.com/dp/SPRITE", sku=SPRITE)
+    p = plan_restock(current(slots=EMPTY_17), desired(with_backup(pickle_17(), amazon)), CONFIG, THURSDAY_NOON)
+    assert p.ok and line(p, "17").purchase.alternate.sku == SPRITE
+    assert any("Amazon cutoff" in w for w in p.warnings)
+    bjs = replace(SPRITE_BACKUP, store="BJs")
+    p = plan_restock(current(slots=EMPTY_17), desired(with_backup(pickle_17(), bjs)), CONFIG, FRIDAY_MIDNIGHT)
+    assert line(p, "17").purchase.alternate is None and warned(p, "17", "BJs cutoff")
 
 
 # --- The agent's tools, through the MCP server and the fake bridge (database) ----------------------------------
@@ -148,6 +223,17 @@ def test_a_backup_the_bridge_or_the_table_cant_take_is_dropped(db, fake, backup,
     assert "alternate" not in fake.posts[0]["lines"][0]
     assert any(w.startswith(f"{code}: slot 15:") and why in w for w in reply["warnings"]), reply["warnings"]
     assert reply["warnings"] == previewed["warnings"]
+
+
+def test_a_sourcing_row_whose_link_the_bridge_would_refuse_is_dropped_and_the_order_goes(db, fake):  # noqa: F811
+    """Second review: a checked row with a 2,100-character link went out as the backup and failed the schema."""
+    sold_out(db, fake)
+    pickle_row(db, url="https://www.walmart.com/ip/" + "a" * 2100)
+    previewed, reply = preview_and_submit(backed("PICKLE"))
+    assert reply["success"], reply
+    [posted] = fake.posts
+    assert posted["lines"] == [ln["api"] for ln in previewed["lines"]] and "alternate" not in posted["lines"][0]
+    assert any(w.startswith("alternate_dropped: slot 15:") and "schema" in w for w in reply["warnings"])
 
 
 def test_a_backup_with_an_old_or_missing_price_is_dropped(db, fake):  # noqa: F811

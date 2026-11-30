@@ -246,7 +246,9 @@ def with_substitutes(gathered: planning.Gathered, checked: plan_rounds.Round,
     drink at another store, which the bridge refuses as an alternate (#270). Each is built from its drink's checked
     primary row, its max held to the one stored (`planning.backup_option`, as the agent's backup is). One with no
     checked price, or one over a week old, is dropped with a warning (`gathered.backup_warnings`), and the planner
-    judges the rest (`planner._judge_backup`): a backup never refuses the fill, it only goes without."""
+    judges the rest (`planner._judge_backup`): a backup never refuses the fill, it only goes without. The planner is
+    also given the fill's cap (`plan_rounds.FILL_CAP_CENTS`, `planner.Config.max_purchases_cents`), so a backup that
+    would put the fill over it is dropped too; the primaries alone over it are `over_fill_cap`."""
     table = {s.product: s for s in gathered.current.sourcing_table}
     ours = {s.sku for s in checked.slots.values() if s.sku}
     dropped = []
@@ -262,7 +264,9 @@ def with_substitutes(gathered: planning.Gathered, checked: plan_rounds.Round,
             continue
         table[sku] = replace(source, alternate=option)
     current = replace(gathered.current, sourcing_table=tuple(table[k] for k in sorted(table)))
-    return replace(gathered, current=current, backup_warnings=(*gathered.backup_warnings, *dropped))
+    config = replace(gathered.config, max_purchases_cents=plan_rounds.FILL_CAP_CENTS)
+    return replace(gathered, current=current, config=config,
+                   backup_warnings=(*gathered.backup_warnings, *dropped))
 
 
 def _substituting(conn: psycopg.Connection, pick: Picked) -> Callable[[planning.Gathered], planning.Gathered]:

@@ -113,7 +113,13 @@ class FakeBridge:
                 posted = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 fake.posts.append(posted)
                 fake.received.set()
-                # The real bridge refuses an alternate that is the primary's product, even at another store (#270).
+                # The real bridge checks the body against its schema (FastAPI's 422, `detail`), then refuses an
+                # alternate that is the primary's product, even at another store (#270). So a 201 here means the body
+                # would pass both (`vending.purchase_schema`, checked against the OpenAPI file by its own tests).
+                from vending import purchase_schema
+                if (off := purchase_schema.body_problems(posted)) and fake.raw is None and fake.answer[0] == 201:
+                    self._reply(422, {"detail": [{"msg": p} for p in off]})
+                    return
                 same = [{"index": i, "slot": ln.get("slot"), "choice": "alternate", "sku": ln["primary"].get("sku"),
                          "error_type": "alternate_same_as_primary",
                          "reason": "the alternate must be a different product from the primary"}

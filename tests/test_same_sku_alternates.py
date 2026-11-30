@@ -219,9 +219,10 @@ def test_a_masked_substitute_over_its_stored_cap_is_dropped_not_refused(db, fake
 
 # --- The last seam: the bridge client and the submit check the exact body ------------------------------------
 
-SAME = {"off_cycle": False, "lines": [{"slot": "15", "source": "purchase",
-                                        "primary": {"sku": "COKE20", "store": "Costco", "packs": 1},
-                                        "alternate": {"sku": "COKE20", "store": "Walmart", "packs": 1}}]}
+CHOICE = {"sku": "COKE20", "store": "Costco", "packs": 1, "units_per_pack": 12, "max_price_per_pack": "13.00",
+          "sale_price": "2.50", "change_product": False}
+SAME = {"off_cycle": False, "lines": [{"slot": "15", "source": "purchase", "primary": CHOICE,
+                                        "alternate": dict(CHOICE, store="Walmart")}]}
 
 
 @pytest.mark.parametrize("send", ["post", "post_answer"])
@@ -231,6 +232,42 @@ def test_the_bridge_client_never_sends_a_same_sku_alternate(db, fake, send):  # 
         getattr(fake.client(), send)("/api/v1/purchase-requests", SAME)
     assert refused.value.code == SAME_SKU_ALTERNATE and "slot 15" in str(refused.value)
     assert fake.posts == []
+
+
+@pytest.mark.parametrize("body, code", [
+    ({"off_cycle": False, "lines": (SAME["lines"][0],)}, "same_sku_alternate"),
+    ({"off_cycle": False, "lines": [{"slot": "15", "source": "purchase",
+                                     "primary": dict(CHOICE, url="https://www.walmart.com/ip/" + "a" * 2100)}]},
+     "purchase_body_invalid"),
+])
+def test_the_bridge_client_checks_the_body_as_it_would_send_it(db, fake, body, code):  # noqa: F811
+    """Second review of #273: a tuple of lines skipped the same-SKU check; a primary off the schema was sent."""
+    from vending.bridge import BridgeRefusedLocally
+    for send in ("post", "post_answer"):
+        with pytest.raises(BridgeRefusedLocally) as refused:
+            getattr(fake.client(), send)("/api/v1/purchase-requests", body)
+        assert refused.value.code == code
+    assert fake.posts == []
+
+
+def test_a_body_off_the_schema_is_refused_before_the_attempt_is_saved(db, fake, monkeypatch):  # noqa: F811
+    from vending import planner
+    monkeypatch.setattr(ledger, "db_now", lambda conn: AGENT_NOW)
+    ready(db, capacity=15)
+    stocked(db)
+    table_row(db, fake)
+    real = planner.Line.to_api
+
+    def faulty(self):
+        body = real(self)
+        if body.get("source") == "purchase":
+            body["primary"]["url"] = "https://www.costco.com/" + "a" * 2100
+        return body
+    monkeypatch.setattr(planner.Line, "to_api", faulty)
+    reply = call("submit_desired_state", {"desired": agent_desired(coke_15(fill_to=15)).model_dump()}
+                 ).structuredContent
+    assert not reply["success"] and [r["code"] for r in reply["refusals"]] == ["purchase_body_invalid"]
+    assert fake.posts == [] and db.execute("select count(*) from purchase_submissions").fetchone() == (0,)
 
 
 def test_a_planner_fault_is_refused_before_the_attempt_is_saved(db, fake, monkeypatch):  # noqa: F811

@@ -41,13 +41,13 @@ import hashlib
 import json
 from collections import defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, tzinfo
 from decimal import Decimal
 from fractions import Fraction
 from urllib.parse import urlparse
 
-from vending import capacity
+from vending import capacity, purchase_schema
 from vending.pricing import (
     DEFAULT_TAX_PERCENT,
     Refusal,
@@ -331,6 +331,9 @@ class Config:
     wildcard_purchase_cap_cents: int = 8200
     wildcard_slot: str | None = None
     spendable_floor_cents: int = SPENDABLE_FLOOR_CENTS
+    # The most the request's purchases may cost at the worker's maximum, the visit fee aside, or None for no cap of
+    # its own: the day-one fill's $400 (`vending.fill`). Only backups are dropped to keep within it.
+    max_purchases_cents: int | None = None
 
     def __post_init__(self):
         for name, cents in (("price ceiling", self.price_ceiling_cents),
@@ -554,6 +557,9 @@ class _Slot:
     purchase: Purchase | None = None
     parts: list[FloorPart] = field(default_factory=list)
     fed_by: str | None = None
+    feeding: tuple = ()                 # pooled: the slots this one's purchase also stocks (`_Slot`s)
+    backup: _Option | None = None       # the line's alternate (another drink), while it is kept
+    backup_raw: PurchaseOption | None = None
 
     @property
     def price_changed(self) -> bool:
@@ -692,30 +698,38 @@ def plan_restock(current: CurrentState, desired: DesiredState, config: Config,
                 raw, s, fed, short, extra, sources, active, capacities, slots, config, now, desired.off_cycle,
                 backers)
             if code is not None:
-                warnings.append(f"{code}: slot {s.slot}: the alternate {raw.sku or s.product} for {s.product} "
-                                f"({raw.store} {raw.units_per_pack}-pack) {why}, so the line is sent without it")
-            else:
-                backers[backup.sku] = backers.get(backup.sku, 0) + 1
+                warnings.append(_dropped(s, raw, code, why))
         s.purchase = Purchase(s.shortfall, primary, alternate, tuple((f.slot, f.from_back_stock) for f in fed))
-        for label, option, planned in (("primary", source.primary, primary),
-                                       ("alternate", backup, alternate)):
-            if option is None:
-                continue
-            part = FloorPart(
-                f"{label} {option.store} {option.units_per_pack}-pack, max {_dollars(option.max_cents)}",
-                Fraction(option.max_cents, option.units_per_pack),
-                pack_floor_cents(option.max_cents, option.units_per_pack, config.tax_percent))
-            # A slot fed by this purchase sells its units, so their cost sets its floor too.
-            for t in (s, *fed):
-                t.parts.append(part)
-            if planned.packs > MAX_PACKS:
-                whom = f"slot {s.slot}" + (f" (for slots {', '.join(t.slot for t in (s, *fed))})" if fed else "")
-                refusals.append(Refusal("too_many_packs", (
-                    f"{whom} needs {planned.packs} {option.units_per_pack}-packs from "
-                    f"{option.store}, and a line takes at most {MAX_PACKS}; use a bigger pack, "
-                    f"or lower fill_to or extra_units_to_closet"), s.slot))
+        s.feeding = fed
+        if alternate is not None:
+            # The alternate exactly as the request would carry it must fit the bridge's schema (#270 review).
+            bad = purchase_schema.choice_problems(_line(s).to_api()["alternate"]) if s.price_cents else []
+            if bad:
+                warnings.append(_dropped(s, raw, ALTERNATE_DROPPED, "doesn't fit the bridge's schema: "
+                                         + "; ".join(bad)))
+                s.purchase = replace(s.purchase, alternate=None)
+            else:
+                s.backup, s.backup_raw = backup, raw
+                backers[backup.sku] = backers.get(backup.sku, 0) + 1
+        # The backup's cost is counted once it is kept (`_settle_backups`).
+        option = source.primary
+        part = FloorPart(
+            f"primary {option.store} {option.units_per_pack}-pack, max {_dollars(option.max_cents)}",
+            Fraction(option.max_cents, option.units_per_pack),
+            pack_floor_cents(option.max_cents, option.units_per_pack, config.tax_percent))
+        # A slot fed by this purchase sells its units, so their cost sets its floor too.
+        for t in (s, *fed):
+            t.parts.append(part)
+        if primary.packs > MAX_PACKS:
+            whom = f"slot {s.slot}" + (f" (for slots {', '.join(t.slot for t in (s, *fed))})" if fed else "")
+            refusals.append(Refusal("too_many_packs", (
+                f"{whom} needs {primary.packs} {option.units_per_pack}-packs from "
+                f"{option.store}, and a line takes at most {MAX_PACKS}; use a bigger pack, "
+                f"or lower fill_to or extra_units_to_closet"), s.slot))
     for product in sources.extras_wanted() - extras_placed:
         warnings.append(f"extra_units_to_closet for {product} ignored: no line buys {product}")
+    # Backups are kept only where they can't cost the order anything but money it has room for.
+    _settle_backups(slots, config, desired.off_cycle, current.balance_cents, warnings)
 
     # 6. Cost: expected at the primary's expected price, max at the dearer option.
     cost = _cost_plan(slots, desired.off_cycle, config, current.balance_cents)
@@ -1355,14 +1369,80 @@ def _judge_backup(raw: PurchaseOption, s: _Slot, fed: tuple, short: int, extra: 
         return None, None, ALTERNATE_DROPPED, (f"would need a price of at least {_dollars(floor)} at its max, above "
                                                f"the slot's {_dollars(s.price_cents)}")
     cutoff = config.cutoffs.get(option.store)
-    if not off_cycle and cutoff is not None and _past_cutoff(now.astimezone(_tz(config.timezone)), cutoff,
-                                                             config.week_starts):
+    # The same rule as a primary's (step 7): past a soft cutoff (Amazon) only warns; past a hard one the primary
+    # would be refused, so the backup is dropped.
+    if (not off_cycle and cutoff is not None and option.store not in config.soft_cutoff_stores
+            and _past_cutoff(now.astimezone(_tz(config.timezone)), cutoff, config.week_starts)):
         return None, None, ALTERNATE_DROPPED, f"is past the {option.store} cutoff for this visit"
     most = planned.packs * planned.max_price_per_pack_cents
     if s.slot == config.wildcard_slot and most > config.wildcard_purchase_cap_cents:
         return None, None, ALTERNATE_DROPPED, (f"could cost {_dollars(most)}, over the wildcard's "
                                                f"{_dollars(config.wildcard_purchase_cap_cents)} cap")
     return option, planned, None, None
+
+
+def _dropped(s: _Slot, raw: PurchaseOption, code: str, why: str) -> str:
+    """The warning for a backup dropped from slot `s`'s line."""
+    return (f"{code}: slot {s.slot}: the alternate {raw.sku or s.product} for {s.product} ({raw.store} "
+            f"{raw.units_per_pack}-pack) {why}, so the line is sent without it")
+
+
+def _settle_backups(slots: list[_Slot], config: Config, off_cycle: bool, balance: int, warnings: list[str]) -> None:
+    """Keep the backups judged in step 5 only while the plan can still afford them, then count their costs.
+
+    - The wildcard's drink must be in no other slot (`_substitute_problem`): another slot's backup that is the
+      wildcard's backup is dropped too.
+    - The primaries alone decide whether the order fits: the balance, the spendable floor and any cap on the
+      purchases (`Config.max_purchases_cents`). Then the backups are kept, in slot order, while the worst case
+      (each line at its dearer choice) still fits all of them. The rest are dropped: an optional backup never
+      turns an order the primaries can afford into a refusal (#270 review). If the primaries alone don't fit, every
+      backup goes, so the refusal is about the primaries.
+    - Each kept backup's cost per unit is a cost its slot (and a pooled line's slots) carries, for the floor."""
+    w = next((s for s in slots if s.slot == config.wildcard_slot and s.backup is not None), None)
+    if w is not None:
+        for s in slots:
+            if s is not w and s.backup is not None and s.backup.sku == w.backup.sku:
+                _drop_backup(s, f"is the wildcard's backup (slot {w.slot}), which must be in no other slot", warnings)
+    kept = [s for s in slots if s.backup is not None]
+
+    def fits() -> bool:
+        cost = _cost_plan(slots, off_cycle, config, balance)
+        purchases = cost.max_cents - cost.visit_fee_cents
+        return (cost.max_cents <= balance
+                and (cost.max_cents == 0 or cost.balance_left_at_max_cents >= config.spendable_floor_cents)
+                and (config.max_purchases_cents is None or purchases <= config.max_purchases_cents))
+
+    if kept and not fits():
+        held = {s.slot: s.purchase.alternate for s in kept}
+        for s in kept:
+            s.purchase = replace(s.purchase, alternate=None)
+        room = fits()
+        for s in kept:
+            if room:
+                s.purchase = replace(s.purchase, alternate=held[s.slot])
+                if fits():
+                    continue
+                s.purchase = replace(s.purchase, alternate=None)
+            why = ("would put the order's worst case over what it may spend (the balance, the spendable floor or "
+                   "the cap)" if room else "is dropped with every backup: the order is over what it may spend "
+                   "without them")
+            _drop_backup(s, why, warnings)
+    for s in slots:
+        if s.backup is None:
+            continue
+        option = s.backup
+        part = FloorPart(
+            f"alternate {option.store} {option.units_per_pack}-pack, max {_dollars(option.max_cents)}",
+            Fraction(option.max_cents, option.units_per_pack),
+            pack_floor_cents(option.max_cents, option.units_per_pack, config.tax_percent))
+        for t in (s, *s.feeding):
+            t.parts.append(part)
+
+
+def _drop_backup(s: _Slot, why: str, warnings: list[str]) -> None:
+    warnings.append(_dropped(s, s.backup_raw, ALTERNATE_DROPPED, why))
+    s.purchase = replace(s.purchase, alternate=None)
+    s.backup = s.backup_raw = None
 
 
 def _substitute_problem(s: _Slot, sku: str, fed: tuple, active: set[str], capacities: dict[str, int | None],

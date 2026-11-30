@@ -293,9 +293,15 @@ agent starts a run knowing how fresh each number is. It does not replace `get_ac
     the rail after the visit; omitted means fill the column). Optional `backup`: another drink
     (catalog SKU) the worker buys for the slot if its product can't be bought. It is the line's
     alternate, bought at that drink's checked primary sourcing row. Only for a slot that is empty
-    now; one drink backs at most 2 lines; the worst case counts the dearer choice. One that can't
-    be used is dropped with a warning (`alternate_dropped`, or `alternate_same_sku_dropped` for the
-    slot's own product), never refused.
+    now; one drink backs at most 2 lines; the worst case counts the dearer choice. The primaries
+    alone decide whether the order fits the balance and the spendable floor; backups are kept, in
+    slot order, only while it still fits. Past the Amazon cutoff an Amazon backup only warns, as a
+    primary does; past an in-store cutoff an in-store backup is dropped. The send checks the cutoffs
+    again with the body fixed by the hash, so a backup whose in-store cutoff passes between preview
+    and send refuses that send (`past_cutoff`), as a primary's does; preview again to drop it. The
+    scheduled run is Thursday noon, well before Thursday 23:59. One that can't be used is
+    dropped with a warning (`alternate_dropped`, or `alternate_same_sku_dropped` for the slot's own
+    product), never refused.
   - `off_cycle`: `true` asks for a midweek visit, which costs the midweek fee ($25 by default).
   - `sourcing`: per product to buy, a `primary` and optional `alternate` purchase option (`store`,
     one of `Walmart`, `Costco`, `Amazon`, `BJs`; `units_per_pack` 1 to 60; `max_price_per_pack`;

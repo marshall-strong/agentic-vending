@@ -341,11 +341,16 @@ def test_a_formatted_traceback_of_a_live_read_holds_none_of_the_reply(monkeypatc
     assert_clean(traceback_of(raised.value))
 
 
+# A body the client will send: one off the bridge's schema is refused before sending (`vending.purchase_schema`).
+ORDER = {"off_cycle": False, "lines": [{"slot": "15", "source": "back_stock",
+                                        "load": {"sku": "COKE20", "units": 1, "sale_price": "2.50"}}]}
+
+
 def test_a_write_still_carries_the_servers_reason(client):
     # Not a poll: the answer to our own purchase request, which the agent needs to read.
     answer = Answer(status=422, body=b'{"error": "invalid_lines"}')
     with pytest.raises(BridgeAnswered) as raised:
-        client({"/api/v1/purchase-requests": answer}).post("/api/v1/purchase-requests", {})
+        client({"/api/v1/purchase-requests": answer}).post("/api/v1/purchase-requests", ORDER)
     assert "invalid_lines" in raised.value.detail
 
 

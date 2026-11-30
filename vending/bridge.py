@@ -42,7 +42,7 @@ from datetime import datetime, timezone
 from http import HTTPStatus
 from typing import Any, NamedTuple
 
-from vending import settings
+from vending import purchase_schema, settings
 
 TIMEOUT_SECONDS = 20
 # What a session id looks like before a log line or a URL names it: the bridge's ids are 32 hex digits
@@ -176,40 +176,28 @@ class BridgeRateLimited(BridgeError):
     """Still `429` after every retry. Later calls in the same run would only make it worse."""
 
 
-# The purchase route, and our own code for a body we won't send because the bridge would refuse it.
+# The purchase route. A body for it is checked before it is sent (`vending.purchase_schema`).
 PURCHASE_ROUTE = "/api/v1/purchase-requests"
-SAME_SKU_ALTERNATE = "same_sku_alternate"
+SAME_SKU_ALTERNATE = purchase_schema.SAME_SKU_ALTERNATE
+INVALID_BODY = purchase_schema.INVALID_BODY
 
 
 class BridgeRefusedLocally(BridgeError):
-    """A purchase body we never sent: a line's alternate is the primary's own product (SKU), which the bridge
-    refuses with `422 alternate_same_as_primary`, and a second refusal in a day locks submissions until midnight
-    (#270). Raised before any connection is opened, so nothing left this machine. `code` is `SAME_SKU_ALTERNATE`."""
+    """A purchase body we never sent: the bridge would refuse it, for its schema (`INVALID_BODY`) or for a line whose
+    alternate is the primary's own product (`SAME_SKU_ALTERNATE`, #270), and a second refusal in a day locks
+    submissions until midnight. Raised before any connection is opened, so nothing left this machine. `code` is the
+    first problem's code; `problems` are (code, message)."""
 
-    def __init__(self, problems: list[str]):
-        super().__init__(f"{SAME_SKU_ALTERNATE}: not sent: " + "; ".join(problems))
-        self.code, self.problems = SAME_SKU_ALTERNATE, problems
-
-
-def same_sku_alternates(body: object) -> list[str]:
-    """Each line of a purchase body whose alternate carries the primary's own SKU, in words; [] if none. The last
-    check before a purchase request is sent (`Bridge.post`, `Bridge.post_answer`, `submit_desired_state`): the
-    planner drops such an alternate (`planner.ALTERNATE_SAME_SKU_DROPPED`), so this finds one only by a fault."""
-    lines = body.get("lines") if isinstance(body, dict) else None
-    found = []
-    for i, line in enumerate(lines if isinstance(lines, list) else []):
-        primary = line.get("primary") if isinstance(line, dict) else None
-        alternate = line.get("alternate") if isinstance(line, dict) else None
-        if isinstance(primary, dict) and isinstance(alternate, dict) and alternate.get("sku") == primary.get("sku"):
-            found.append(f"line {i} (slot {line.get('slot')}): its alternate is {primary.get('sku')}, the primary's "
-                         "own product")
-    return found
+    def __init__(self, found: list[tuple[str, str]]):
+        super().__init__(f"{found[0][0]}: not sent: " + "; ".join(message for _, message in found))
+        self.code, self.problems = found[0][0], found
 
 
 def _check_purchase(path: str, body: object) -> None:
-    """Raise `BridgeRefusedLocally` for a purchase body the bridge would refuse for a same-SKU alternate."""
-    if path.split("?", 1)[0].rstrip("/") == PURCHASE_ROUTE and (problems := same_sku_alternates(body)):
-        raise BridgeRefusedLocally(problems)
+    """Raise `BridgeRefusedLocally` for a purchase body the bridge would refuse, checked as the JSON it would be
+    sent as (`purchase_schema.problems`)."""
+    if path.split("?", 1)[0].rstrip("/") == PURCHASE_ROUTE and (found := purchase_schema.problems(body)):
+        raise BridgeRefusedLocally(found)
 
 
 class Bridge:
@@ -254,7 +242,8 @@ class Bridge:
         `3xx`. urllib would follow a `303` with a GET, and that GET's status
         would pass for the bridge's answer to the POST.
 
-        A purchase body with a same-SKU alternate raises `BridgeRefusedLocally` before anything is sent.
+        A purchase body the bridge would refuse (its schema, or a same-SKU alternate) raises `BridgeRefusedLocally`
+        before anything is sent.
         """
         _check_purchase(path, body)
         return json.loads(self._once("POST", path, body, keep_body=True, redirects=False))
@@ -276,8 +265,8 @@ class Bridge:
         submit tool's last checks, with the clock read at that moment, so a slow connect can't carry a send past a
         cutoff. Whatever it raises closes the connection and goes up unchanged: nothing was sent.
 
-        A purchase body with a same-SKU alternate raises `BridgeRefusedLocally` before the connection is opened:
-        nothing is sent (#270).
+        A purchase body the bridge would refuse (its schema, or a same-SKU alternate) raises `BridgeRefusedLocally`
+        before the connection is opened: nothing is sent (#270).
 
         It uses `http.client` directly, not urllib, so no redirect is followed and connecting is its own step.
         It honors `http_proxy`, `https_proxy` and `no_proxy` as urllib does for the rest of this client

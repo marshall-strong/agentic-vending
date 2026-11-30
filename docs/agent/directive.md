@@ -16,7 +16,7 @@ The restock and pricing directive must let a person who has never seen our code 
 
 - One line per slot. No abbreviations the worker would not know.
 - No conditions for the worker to work out. The tool writes any backup itself.
-- A backup drink: give an empty slot a `backup` (another drink's SKU) when its store may be out, so the slot isn't left empty. It costs nothing unless bought, but raises the worst case. It must be a different product; the planner drops one it can't use and says why in the warnings.
+- A backup drink: give an empty slot a `backup` (another drink's SKU) when its store may be out, so the slot isn't left empty. It costs nothing unless bought, but raises the worst case; when money is tight the planner keeps only the backups the order can afford. It must be a different product; the planner drops one it can't use and says why in the warnings.
 - No internal names, IDs or code terms.
 - Prices in 5-cent steps.
 
