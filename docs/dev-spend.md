@@ -6,7 +6,10 @@ It lists the date of the first charge in the report. Set
 
 Development ends at the real ledger opening. The 11 Nov test opening does
 not end it. Before the real opening, the Spendable cell shows development
-spend. After it, the cell shows the competition balance.
+spend. After it, the cell shows the competition balance, and development
+spend stays on the page as its own section under Money, marked "not from
+the $600": the spend to the opening plus test calls since (rehearsals,
+re-prices), together against the cap (#272).
 
 ```sh
 python -m vending.dev_spend

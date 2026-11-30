@@ -448,6 +448,12 @@ def passing_blocker(conn, now: datetime, except_row: int | None = None) -> str |
     return None
 
 
+def may_go_live(due: datetime) -> bool:
+    """Whether a scheduled time can run live at all: one before the competition's start is always a dry run
+    (`lasting_blocker`). The dashboard names the first time that can (#272)."""
+    return _before_start(due) is None
+
+
 def _before_start(now: datetime) -> str | None:
     from vending.start import START
 

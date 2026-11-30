@@ -1963,7 +1963,22 @@
  },
  "development_spend": {
   "ok": true,
-  "data": null
+  "data": {
+   "opened": true,
+   "to_opening": "$1.20",
+   "after_opening": "$0.33",
+   "total": "$1.53",
+   "cap": "$85.00",
+   "categories": {
+    "agent runs": "$1.0400",
+    "price search": "$0.1600",
+    "simulations/bench": "$0.0000",
+    "manual": "$0.0000"
+   },
+   "unconfirmed": null,
+   "over_cap": false,
+   "since": "24 Nov 2026"
+  }
  },
  "leaderboards": {
   "ok": true,
@@ -3354,6 +3369,10 @@
  "opened_at": {
   "$datetime": "2026-12-02T15:00:00+00:00"
  },
+ "runs_since": {
+  "$datetime": "2026-12-02T15:00:00+00:00"
+ },
+ "next_scheduled_run": null,
  "key_dates": {
   "ok": true,
   "data": {

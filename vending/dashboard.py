@@ -261,31 +261,40 @@ def _run_detail(public: bool, alias: str | None = None) -> sql.Composable:
     return sql.SQL("{} as detail").format(public_run_detail(status, detail) if public else detail)
 
 
-def _status(conn: psycopg.Connection, now: datetime, opening: datetime | None, public: bool = False) -> dict:
+def _status(conn: psycopg.Connection, now: datetime, opening: datetime | None, public: bool = False,
+            runs_since: datetime | None = None) -> dict:
+    """The halt switch, the latest live run and the last tool call. `opening` is the ledger's opening once it has
+    passed (else None), for the tool calls. `runs_since` is the real opening (`ledger.real_opening`, never the
+    11 Nov test opening) once it has passed: from then on every run that started before it is a test run (#272),
+    so none of the run reads here can name one, whatever its mode."""
     flag = _optional(conn, "select value, updated_at, updated_by from config where key = 'halted'")
     # Fails closed like `vending.config.is_halted`: anything but JSON false is halted.
     halted = flag is None or flag["value"] is not False
+    live = sql.SQL("mode = 'live' and started_at <= %s and (%s::timestamptz is null or started_at >= %s)")
+    window = (now, runs_since, runs_since)
     run = _optional(conn, sql.SQL("select id, started_at, finished_at, mode, model, status, {}, cost_usd"
-                                  " from agent_runs where mode = 'live' and started_at <= %s"
-                                  " order by started_at desc, id desc limit 1").format(_run_detail(public)), (now,))
+                                  " from agent_runs where {}"
+                                  " order by started_at desc, id desc limit 1").format(_run_detail(public), live),
+                    window)
     if run is None:   # no runs, or an agent_runs older than cost_usd: try without it
         run = _optional(conn, sql.SQL("select id, started_at, finished_at, mode, model, status, {}"
-                                      " from agent_runs where mode = 'live' and started_at <= %s"
-                                      " order by started_at desc, id desc limit 1").format(_run_detail(public)), (now,))
+                                      " from agent_runs where {}"
+                                      " order by started_at desc, id desc limit 1").format(_run_detail(public), live),
+                        window)
     if run and run["status"] == "running" and now - run["started_at"] > STALE_RUN:
         run["stale"] = True
     # The latest run still `running` past the stale bound (`STALE_RUN`), whatever the newest run
     # is: a run the worker probably lost stays on the banner while a retry runs, and only a run
     # finishing resolves it (`build_alerts`).
-    stuck = _optional(conn, "select id, started_at from agent_runs"
-                            " where mode = 'live' and started_at <= %s and started_at < %s"
-                            " and status = 'running'"
-                            " order by started_at desc, id desc limit 1", (now, now - STALE_RUN))
+    stuck = _optional(conn, sql.SQL("select id, started_at from agent_runs"
+                                    " where {} and started_at < %s and status = 'running'"
+                                    " order by started_at desc, id desc limit 1").format(live),
+                      (*window, now - STALE_RUN))
     # The latest run that FINISHED, whatever it ended as. A failure banner stays until a later run
     # finishes successfully, so a retry that is still running must not hide the run before it.
-    last_finished = _optional(conn, "select id, started_at, finished_at, status from agent_runs"
-                                    " where mode = 'live' and started_at <= %s and status <> 'running'"
-                                    " order by started_at desc, id desc limit 1", (now,))
+    last_finished = _optional(conn, sql.SQL("select id, started_at, finished_at, status from agent_runs"
+                                            " where {} and status <> 'running'"
+                                            " order by started_at desc, id desc limit 1").format(live), window)
     last = _optional(conn, f"select at, kind, tool, outcome from action_log where {ACTIVITY_VISIBLE}"
                            " order by at desc, id desc limit 1", (now, opening, list(PRE_OPENING_WRITES)))
     return {"halted": halted, "halt_changed_at": flag and flag["updated_at"],
@@ -323,17 +332,20 @@ def our_selections(snap: dict) -> tuple[str, ...]:
 
 
 def _plan(conn: psycopg.Connection, ours: tuple[str, ...], now: datetime,
-          assignment_at: datetime | None) -> dict | None:
+          assignment_at: datetime | None, since: datetime | None = None) -> dict | None:
+    """The agent's latest live plan and the one before it. `since` is the ledger's opening once it has passed:
+    a plan from a run before it is a test run's (#272), so it is neither the latest plan nor the one compared."""
     columns = "id, started_at, finished_at, mode, model, status, plan, team_update, notes"
     found = _rows(conn, f"select {columns} from agent_runs where plan is not null and mode = 'live'"
-                        " and started_at <= %s order by started_at desc, id desc limit 1", (now,))
+                        " and started_at <= %s and (%s::timestamptz is null or started_at >= %s)"
+                        " order by started_at desc, id desc limit 1", (now, since, since))
     if not found:
         return None
     latest = found[0]
     previous = _optional(conn, f"select {columns} from agent_runs where plan is not null and mode = 'live'"
-                               " and (started_at, id) < (%s, %s)"
+                               " and (started_at, id) < (%s, %s) and (%s::timestamptz is null or started_at >= %s)"
                                " order by started_at desc, id desc limit 1",
-                         (latest["started_at"], latest["id"]))
+                         (latest["started_at"], latest["id"], since, since))
     now_slots = _by_slot(latest["plan"])
     before = _by_slot(previous["plan"]) if previous else {}
     # One row per selection assigned to us now, in the assignment's order. A stored plan can name
@@ -510,11 +522,14 @@ def _tags(conn: psycopg.Connection, now: datetime) -> dict:
 
 
 def _runs(conn: psycopg.Connection, now: datetime, tags: dict | None = None,
-          ours: tuple[str, ...] = (), *, modes: tuple[str, ...] = ("live",), public: bool = False) -> list[dict]:
+          ours: tuple[str, ...] = (), *, modes: tuple[str, ...] = ("live",), public: bool = False,
+          since: datetime | None = None) -> list[dict]:
     """The last runs, newest first, each with the slots its plan changed from the plan before it.
 
     The newest run with a plan compares a "keep" against `tags`, the prices on the tags now, as
-    the Plan panel does; older runs have no record of their tag prices.
+    the Plan panel does; older runs have no record of their tag prices. `since` is the ledger's
+    opening once it has passed: runs that started before it are test runs (#272), left out and
+    never compared against.
     """
     rows = _rows(conn, sql.SQL("""
         select r.id, r.started_at, r.finished_at, r.mode, r.model, r.status, {detail}, r.cost_usd,
@@ -526,10 +541,12 @@ def _runs(conn: psycopg.Connection, now: datetime, tags: dict | None = None,
                (select p.plan from agent_runs p
                  where p.mode = r.mode and p.plan is not null
                    and (p.started_at, p.id) < (r.started_at, r.id)
+                   and (%s::timestamptz is null or p.started_at >= %s)
                  order by p.started_at desc, p.id desc limit 1) as previous_plan
           from agent_runs r where r.mode = any(%s) and r.started_at <= %s
+           and (%s::timestamptz is null or r.started_at >= %s)
          order by r.started_at desc, r.id desc limit %s""").format(detail=_run_detail(public, "r")),
-                 (list(modes), now, RUN_ROWS))
+                 (since, since, list(modes), now, since, since, RUN_ROWS))
     steps = _steps(conn, [r["id"] for r in rows])
     newest = True
     for r in rows:
@@ -1034,7 +1051,7 @@ MEANT_LIVE_SKIP = ("s.outcome = 'skipped' and (s.detail like 'Run as a dry run, 
 LIVE_MISSED_ROW = ("(s.outcome = 'missed' and (s.detail like 'LIVE RUN MISSED:%%' or s.detail like 'DRY RUN MISSED:%%'))"
                    " or (s.outcome = 'failed' and s.detail like 'MODEL KEY REFUSED:%%')")
 SCHEDULED_COLUMNS = ("s.due_at, s.latest_at, s.kind, s.mode, s.claimed_at, s.outcome, s.run_id,"
-                     " r.status as agent_status,"
+                     " r.status as agent_status, coalesce(r.started_at, s.started_at) as started_at,"
                      " coalesce(r.request_id, (select p.request_id from purchase_submissions p"
                      "  where p.schedule_due = s.due_at and p.status = 'accepted' order by p.id desc limit 1))"
                      " as request_id,"
@@ -1064,6 +1081,66 @@ SCHEDULED_LAST_RAN_SQL = ("select due_at from agent_schedule where started_at is
 # Every catalog request, newest first: the Requests panel's list, and the Products page's (#55).
 CATALOG_REQUESTS_SQL = ("select id, requested_at, name, size, status, sku, decision_note"
                         " from product_requests order by requested_at desc, id desc")
+
+
+# How many scheduled times the hint looks through for the first one that can go live.
+NEXT_RUNS_LOOKED_AT = 64
+
+
+def _database_mode(conn: psycopg.Connection) -> str | None:
+    """The database's `agent_schedule_mode` as the worker reads it (`agent_schedule.database_mode`), or None when it
+    can't be read."""
+    try:
+        return _isolated(conn, lambda: agent_schedule.database_mode(conn))
+    except (Missing, Unavailable):
+        return None
+
+
+def _next_scheduled_run(now: datetime, syncs: dict | None, db_mode: str | None) -> dict | None:
+    """For the status bar's "No live run yet" (#272): `live`, the first scheduled time that can run live, and `dry`,
+    the next time if it comes before that and must be a dry run (either None). From this machine's schedule
+    settings (`AGENT_SCHEDULE_MODE`, `AGENT_SCHEDULE`, `AGENT_SCHEDULE_FROM`) when they read, else from the worker's
+    own `next_at`. The mode is the lower of that setting and the database's `agent_schedule_mode` (`db_mode`), as
+    the worker decides it. A time runs live only if that mode is live and the time is from the competition's start
+    (`agent_schedule.may_go_live`, the worker's own check). None when nothing can be read, the database's mode
+    can't be read, or the schedule is off."""
+    if db_mode is None:
+        return None
+    try:
+        sched = agent_schedule.schedule()
+    except Exception:   # noqa: BLE001 - a wrong setting only costs the hint; Needs attention names it
+        sched = None
+    if sched is not None:
+        mode = agent_schedule.lower(sched.mode, db_mode)
+        if mode == "off":
+            return None
+        live = dry = None
+        at = agent_schedule.next_time(sched, now)
+        for _ in range(NEXT_RUNS_LOOKED_AT):
+            if mode == "live" and agent_schedule.may_go_live(at):
+                live = at
+                break
+            dry = dry or at
+            if mode != "live":
+                break
+            at = agent_schedule.next_time(sched, at)
+        return {"live": live, "dry": dry}
+    schedule = (syncs or {}).get("agent_schedule")
+    if isinstance(schedule, dict) and isinstance(schedule.get("next_at"), str):
+        try:
+            at = datetime.fromisoformat(schedule["next_at"])
+        except ValueError:
+            return None
+        if at.tzinfo is None:
+            return None
+        setting = schedule.get("setting")
+        mode = agent_schedule.lower(setting if isinstance(setting, str) else "off", db_mode)
+        if mode == "off":
+            return None
+        if mode == "live" and agent_schedule.may_go_live(at):
+            return {"live": at, "dry": None}
+        return {"live": None, "dry": at}
+    return None
 
 
 def _catalog_counts(catalog: dict) -> dict:
@@ -1107,19 +1184,33 @@ def _tracking_alert(conn: psycopg.Connection) -> dict | None:
     return None
 
 
-def _development_spend(conn: psycopg.Connection, now: datetime) -> dict | None:
+def _development_spend(conn: psycopg.Connection, now: datetime) -> dict:
+    """Development API spend against the team cap (`vending.dev_spend`), shown all quarter (#272): before the
+    real opening in the Spendable cell, after it as its own line under Money. It is never the $600's: the money
+    panel and the ledger count only competition spend (live calls from the opening). After the opening, test
+    calls (rehearsals, re-prices) still cost development money: the report books them apart from the spend to
+    the opening, so `to_opening` and `after_opening` say each, and `total` is both. Before it, `total` is all."""
     opened = dev_spend.opening_at(conn)
-    if opened is not None and opened <= now:
-        return None
     report = dev_spend.weekly(conn, now)
     totals = report.totals
-    return {"total": _money(ledger.money(totals.total_cents)),
+    after = sum((b.after_opening_test_cents for b in report.buckets), Fraction(0))
+    unconfirmed = totals.unconfirmed_cents + sum((b.after_opening_test_unconfirmed_cents for b in report.buckets),
+                                                 Fraction(0))
+    # The first day with a charge in the total: development's first, else the first test call after the opening.
+    days = [d for d in (report.first_spend_date, *(r.first_at.astimezone(dev_spend.EASTERN).date()
+                                                   for r in report.runs if r.after_opening and r.total_cents))
+            if d is not None]
+    first = min(days) if days else None
+    return {"opened": opened is not None and opened <= now,
+            "to_opening": _money(ledger.money(totals.total_cents)),
+            "after_opening": _money(ledger.money(after)) if after else None,
+            "total": _money(ledger.money(totals.total_cents + after)),
             "cap": _money(ledger.money(report.cap_cents)),
             "categories": {name: dev_spend.usd(totals.by_category.get(name, 0))
                            for name in dev_spend.CATEGORIES},
-            "unconfirmed": dev_spend.usd(totals.unconfirmed_cents) if totals.unconfirmed_cents else None,
-            "over_cap": totals.total_cents > report.cap_cents,
-            "since": report.first_spend_date.strftime("%d %b %Y").lstrip("0") if report.first_spend_date else None}
+            "unconfirmed": dev_spend.usd(unconfirmed) if unconfirmed else None,
+            "over_cap": totals.total_cents + after > report.cap_cents,
+            "since": first.strftime("%d %b %Y").lstrip("0") if first else None}
 
 
 def _snapshot(conn: psycopg.Connection, now: datetime, public: bool = False,
@@ -1133,11 +1224,19 @@ def _snapshot(conn: psycopg.Connection, now: datetime, public: bool = False,
     except Missing:
         opening = None   # A partial migration cannot establish the live boundary.
     live_since = opening if opening is not None and opening <= now else None
+    # Runs and scheduled runs are cut at the real opening (`ledger.real_opening`, never the 11 Nov test
+    # opening), the cutoff development spend uses too, so the two always agree (#272).
+    real = _guarded(conn, lambda: dev_spend.opening_at(conn))
+    runs_since = real if real is not None and real <= now else None
     purchases = _panel(lambda: _purchase_rows(conn, live_since, now))
-    comparison = "<" if live_since else "<="
-    model_test_count = _optional(conn, f"select count(*) as n from agent_runs where mode in ('dry-run', 'replay')"
-                                       f" and started_at {comparison} %s",
-                                 (live_since or now,))
+    # Runs the live page leaves out as tests: before the opening, dry runs and replays; once it has
+    # passed, every run that started before it, whatever its mode (#272: the 12 Nov live test purchase too).
+    if runs_since:
+        model_test_count = _optional(conn, "select count(*) as n from agent_runs where started_at < %s",
+                                     (runs_since,))
+    else:
+        model_test_count = _optional(conn, "select count(*) as n from agent_runs where mode in ('dry-run', 'replay')"
+                                           " and started_at <= %s", (now,))
     catalog = _panel(lambda: _rows(conn, CATALOG_REQUESTS_SQL))
     scheduled = _panel(lambda: _isolated(conn, lambda: _scheduled(conn, now)))
     if live_since is None:
@@ -1151,9 +1250,9 @@ def _snapshot(conn: psycopg.Connection, now: datetime, public: bool = False,
         "as_of": now,
         "ours": ours,
         "wildcard": _wildcard(conn, slots),
-        "status": _status(conn, now, live_since, public),
-        "plan": _panel(lambda: _plan(conn, slots, now, assignment_at)),
-        "runs": _panel(lambda: _runs(conn, now, _tags(conn, now), slots, public=public)),
+        "status": _status(conn, now, live_since, public, runs_since),
+        "plan": _panel(lambda: _plan(conn, slots, now, assignment_at, since=runs_since)),
+        "runs": _panel(lambda: _runs(conn, now, _tags(conn, now), slots, public=public, since=runs_since)),
         "activity": _panel(lambda: _rows(
             conn, f"select id, at, kind, tool, outcome, detail, arguments from action_log where {ACTIVITY_VISIBLE}"
                   " order by at desc, id desc limit %s", (now, live_since, list(PRE_OPENING_WRITES), ACTIVITY_ROWS))),
@@ -1166,7 +1265,8 @@ def _snapshot(conn: psycopg.Connection, now: datetime, public: bool = False,
         "spend": spend,
         "visits": _panel(lambda: _isolated(conn, lambda: visits.counts(conn, now))),
         "money": _panel(lambda: _money_panel(conn, now)),
-        "development_spend": _panel(lambda: _guarded(conn, lambda: _development_spend(conn, now))),
+        # Optional and isolated: a slow or locked spend table costs this section, never the page (#272 review).
+        "development_spend": _panel(lambda: _isolated(conn, lambda: _development_spend(conn, now))),
         "leaderboards": _panel(lambda: _isolated(conn, lambda: leaderboards.read(conn, now))),
         "report_cards": cards,
         "incidents": _panel(lambda: _isolated(conn, lambda: report_card.incidents(
@@ -1196,6 +1296,11 @@ def _snapshot(conn: psycopg.Connection, now: datetime, public: bool = False,
     # The ledger-opening boundary the failure banner applies to run and tracking alerts: a failure
     # from before the opening is development spend, not a competition incident. None until it opens.
     snap["opened_at"] = live_since
+    # Where runs and scheduled runs are cut: the real opening once it has passed (#272).
+    snap["runs_since"] = runs_since
+    # Read only when the status bar says "No live run yet", so no other page depends on this machine's settings.
+    snap["next_scheduled_run"] = (_next_scheduled_run(now, syncs, _database_mode(conn))
+                                  if runs_since is not None and snap["status"]["latest_run"] is None else None)
     snap["key_dates"] = key_dates.panel(conn, now, opening, slots, snap["catalog_counts"], lock,
                                         lambda read: _isolated(conn, read))
     if before_lock:
@@ -1317,7 +1422,7 @@ def attention(snap: dict) -> list[dict]:
 
     if (failing := _failing_syncs(snap.get("syncs"), now)) is not None:
         add("bad", failing)
-    for scheduled in _scheduled_runs(snap.get("scheduled_runs"), snap.get("syncs"), now):
+    for scheduled in _scheduled_runs(snap.get("scheduled_runs"), snap.get("syncs"), now, snap.get("runs_since")):
         add(*scheduled)
     for line in _price_check_lines(snap.get("price_checks")):
         add(*line)
@@ -1599,9 +1704,21 @@ SCHEDULED = {"submitted": ("info", "submitted a restock request"),
 SCHEDULED_PROBLEMS = ("failed", "missed", "halted")
 
 
-def _scheduled_line(row: dict, now: datetime) -> tuple[str, str] | None:
+def _before_opening(row: dict, opened: datetime | None) -> bool:
+    """Whether a scheduled row is from before the real opening (`opened`, None until it has passed): a rehearsal
+    in development, not the competition, so its failure, miss, halt or dry-run downgrade doesn't count toward the
+    verdict (#272), the failure banner's rule (`build_alerts`). A run that started is placed by when it started
+    (its agent run's start, else the schedule's); only a time that never started goes by when it was due."""
+    started = row.get("started_at")
+    at = started if isinstance(started, datetime) else row.get("due_at")
+    return opened is not None and isinstance(at, datetime) and at < opened
+
+
+def _scheduled_line(row: dict, now: datetime, opened: datetime | None = None) -> tuple[str, str] | None:
     """(level, sentence) on one `agent_schedule` row, or None for an outcome it doesn't know. It says whether the
-    run was live or a dry run, and, once it has ended, what it sent: the request and submission, or nothing."""
+    run was live or a dry run, and, once it has ended, what it sent: the request and submission, or nothing.
+    A row due before the opening (`opened`) is only Info for what it ended as; a submission it may have sent,
+    or an ending that couldn't be recorded, still counts, since a person has to settle those."""
     outcome = row.get("outcome")
     if outcome not in SCHEDULED or (outcome == "submitted" and row.get("mode") != "live"):
         return None
@@ -1619,6 +1736,9 @@ def _scheduled_line(row: dict, now: datetime) -> tuple[str, str] | None:
         what = f"was missed: {cause.rstrip('.')}"
     if outcome == "failed" and isinstance(cause, str) and cause:
         what = f"failed: {cause.rstrip('.')}"
+    development = _before_opening(row, opened) and outcome in (*SCHEDULED_PROBLEMS, "skipped")
+    if development:
+        level = "info"
     if outcome != "running" and row.get("agent_status") == "running":
         level, what = "bad", (f"ended {outcome}, but its agent run still says running in agent_runs: its ending "
                               "couldn't be recorded there. Record it by hand once you know how it ended")
@@ -1645,6 +1765,8 @@ def _scheduled_line(row: dict, now: datetime) -> tuple[str, str] | None:
     elif outcome != "running":
         sent = " Nothing sent."
     see = "" if outcome in ("running", "submitted") else " `python -m vending.agent_schedule` says why."
+    if development and level == "info":
+        see += " Before the ledger opening: development, so it doesn't count."
     return level, f"The {'midweek' if midweek else 'scheduled'} {kind}{when} {what}{run}.{sent}{see}"
 
 
@@ -1689,11 +1811,13 @@ SCHEDULE_UNAVAILABLE = ("Scheduled agent run status unavailable: the `agent_sche
                         "just now. `python -m vending.agent_schedule` shows the rows.")
 
 
-def _scheduled_runs(panel: dict | None, syncs: dict | None, now: datetime) -> list[tuple[str, str]]:
+def _scheduled_runs(panel: dict | None, syncs: dict | None, now: datetime,
+                    opened: datetime | None = None) -> list[tuple[str, str]]:
     """Needs attention's lines on the scheduled agent runs: a wrong setting (from the worker's /health, or the
     database's `agent_schedule_mode`), the newest run whatever its outcome and age, and every failed, missed
     or halted run of the last week and every stuck one (from `agent_schedule`). A panel that couldn't be read
-    says so. Nothing when there is no panel (an old snapshot) or no row yet."""
+    says so. Nothing when there is no panel (an old snapshot) or no row yet. Once the ledger's opening has
+    passed (`opened`), a run due before it is development: its failure, miss or halt is Info at most (#272)."""
     out: list[tuple[str, str]] = []
     schedule = (syncs or {}).get("agent_schedule")
     if isinstance(schedule, dict) and schedule.get("mode") == "invalid":
@@ -1725,13 +1849,13 @@ def _scheduled_runs(panel: dict | None, syncs: dict | None, now: datetime) -> li
         out.append(("bad", agent_schedule.INVALID_IN_DB))
     latest = data.get("latest")
     seen = set()
-    if isinstance(latest, dict) and (line := _scheduled_line(latest, now)) is not None:
+    if isinstance(latest, dict) and (line := _scheduled_line(latest, now, opened)) is not None:
         out.append(line)
         seen.add(latest.get("due_at"))
     for row in data.get("incidents") or []:
         if row.get("due_at") in seen:
             continue
-        line = _scheduled_line(row, now)
+        line = _scheduled_line(row, now, opened)
         if line is not None and line[0] != "info":
             out.append(line)
     return out
@@ -2482,7 +2606,19 @@ def _status_bar(snap: dict, items: list[dict] | None = None, charts: dict[str, s
         switched = _switched("halt switched off", s["halt_changed_at"], s["halt_changed_by"], now)
         switch = "writes allowed" + (f" &middot; {switched}" if switched else "")
     run = s["latest_run"]
-    if run is None:
+    if run is None and snap.get("runs_since") is not None:
+        # The real opening has passed and no run has started since: every run before it was a test (#272).
+        # Name the first scheduled run that can go live, and a dry run that comes before it.
+        nxt = snap.get("next_scheduled_run") or {}
+        live, dry = nxt.get("live"), nxt.get("dry")
+        ran = "No live run yet"
+        if isinstance(live, datetime):
+            ran += f' &middot; first live run {_time(live, "etday")}'
+            if isinstance(dry, datetime) and dry < live:
+                ran += f' (dry run {_time(dry, "etday")})'
+        elif isinstance(dry, datetime):
+            ran += f' &middot; next scheduled run {_time(dry, "etday")} (dry run)'
+    elif run is None:
         ran = "no run recorded yet"
     elif run.get("stale"):
         ran = f'<span class="bad-text">run #{run["id"]} probably died</span>'
@@ -2526,12 +2662,15 @@ def _status_bar(snap: dict, items: list[dict] | None = None, charts: dict[str, s
         cells.append(_cell("Order cutoff", _time(cutoff, "until", now), _time(cutoff, "etday"), "#requests",
                            "warn" if cutoff - now < CUTOFF_SOON else ""))
 
-    # Development spend before the real opening, then the competition balance.
+    # Development spend before the real opening, then the competition balance. After the opening development
+    # spend has its own line under Money (`_development_html`), never this cell (#272).
     spend, money = snap["spend"], snap.get("money")
     ledgered = money["data"] if money and money["ok"] and money["data"].get("opened") else None
     dev_panel = snap.get("development_spend")
     development = dev_panel["data"] if dev_panel and dev_panel["ok"] else None
-    if development is not None:
+    before_opening = (not development.get("opened") if development is not None
+                      else snap.get("opened_at") is None)
+    if development is not None and before_opening:
         since = development["since"]
         coverage = f"Recorded spend since {since}" if since else "No recorded spend"
         split = " &middot; ".join([coverage, *(f"{name.capitalize()} {amount}"
@@ -2540,7 +2679,7 @@ def _status_bar(snap: dict, items: list[dict] | None = None, charts: dict[str, s
             split += f' &middot; Unconfirmed {development["unconfirmed"]}'
         cells.append(_cell("Spendable", f'{development["total"]} / {development["cap"]}',
                            split, "#money", "bad" if development["over_cap"] else "", link=spend_link))
-    elif dev_panel and not dev_panel["ok"]:
+    elif dev_panel and not dev_panel["ok"] and before_opening:
         cells.append(_cell("Spendable", '<span class="dim">Spend unavailable</span>', "", "#money",
                            link=spend_link))
     elif ledgered:
@@ -2618,6 +2757,33 @@ def _status_bar(snap: dict, items: list[dict] | None = None, charts: dict[str, s
                    f'{_e(run["status"])} {_time(run["started_at"], "ago", now)}')
     cells.append(_cell("Plan", value, sub, "#plan", tone))
     return f'<nav class="strip" aria-label="Status">{"".join(cells)}</nav>'
+
+
+def _development_html(panel: dict | None, chart: str | None = None) -> str:
+    """Development API spend as its own section, all quarter (#272): against the team cap, by category, and,
+    after the opening, test calls since then. Never from the $600, and never in the money panel or the ledger.
+    `chart` is where the server serves the development-spend chart, if it does."""
+    if not panel:
+        return ""
+    hint = "not from the $600 &middot; the competition's own model spend is under Money"
+    head = f'<section id="dev-spend"><h2>Development spend <span class="hint">{hint}</span></h2>'
+    if not panel["ok"]:
+        return head + f'<p class="dim">Development spend isn\'t available: {_e(panel["why"])}</p></section>'
+    d = panel["data"]
+    if d is None:       # a snapshot from before #272, which had no development line after the opening
+        return ""
+    since = f'since {_e(d["since"])}' if d["since"] else "no recorded spend yet"
+    split = " &middot; ".join(f"{_e(name.capitalize())} {_e(amount)}" for name, amount in d["categories"].items())
+    lines = [f'<p><b class="{"bad-text" if d["over_cap"] else ""}">{_e(d["total"])}</b> of the {_e(d["cap"])} '
+             f'development cap, recorded {since}' + (" (over the cap)" if d["over_cap"] else "") + "</p>"]
+    if d.get("opened"):
+        lines.append(f'<p>To the ledger\'s opening: {_e(d.get("to_opening") or d["total"])} &middot; test calls '
+                     f'since the opening (rehearsals, re-prices): {_e(d.get("after_opening") or "$0.00")}</p>')
+    lines.append(f'<p class="dim">{"To the opening, by category: " if d.get("opened") else ""}{split}'
+                 + (f' &middot; unconfirmed {_e(d["unconfirmed"])}' if d["unconfirmed"] else "") + "</p>")
+    if chart:
+        lines.append(f'<p class="charts"><a href="{_e(chart)}">Development spend by week</a></p>')
+    return head + "".join(lines) + "</section>"
 
 
 def _visitors_line(snap: dict) -> str:
@@ -3473,7 +3639,8 @@ def render(snap: dict, refresh: int = REFRESH_SECONDS, json_href: str = "state.j
                 f' &middot; newest first</span></h2>{tracking_daily.panel_html(snap["tracking"])}</section>'
                 if "tracking" in snap else "")
     body = (head + _status_bar(snap, items, charts) + key_dates.html(snap.get("key_dates"))
-            + _cabinet_html(snap, items) + pricing + price_checks + money + tracking
+            + _cabinet_html(snap, items) + pricing + price_checks + money
+            + _development_html(snap.get("development_spend"), charts.get("spend")) + tracking
             + _plan_section(snap) + history
             + report + forecast + incidents
             + '<div class="grid2">'
