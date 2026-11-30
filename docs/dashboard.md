@@ -589,6 +589,13 @@ the charts instead.
   `127.0.0.1` or `localhost`, so another website can't point its own name at your machine and
   read the page.
 - **It costs nothing to run.** No model calls, no new services, no new packages.
+- **It reads each repeated thing once (#250).** The whole page is one read-only, repeatable-read
+  transaction, so the panels share the reads they repeat: a setting, the stored slot assignment, the
+  ledger's entries and opening, the receipts, and the poll counters. `vending.snapshot_reads` keeps
+  them only while `snapshot` runs, on its own connection. The agent, the planner, the ledger's writes
+  and every other page read the database each time, as before. On the demo seed one snapshot sends
+  189 queries instead of 317, and `tests/test_snapshot_reads.py` checks that the page is the same
+  either way.
 - **It never writes the visit counts itself.** The container's worker counts sign-ins and visits
   with the syncs' login; the page only reads `page_visit_totals` and the last week of
   `page_visits`, and its refresh says it is one (a header, or `?refresh=1` without scripts), so

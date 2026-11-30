@@ -76,7 +76,7 @@ from fractions import Fraction
 import re
 from typing import TYPE_CHECKING
 
-from vending import counters
+from vending import counters, snapshot_reads
 from vending.slots import DEVICE_ID, our_slots
 
 if TYPE_CHECKING:  # the replay itself needs no database, so its tests run without psycopg
@@ -1122,10 +1122,10 @@ def run_history(count: SlotCount, seen: Iterable[tuple[datetime, str | None, int
 
 def opening_at(conn: psycopg.Connection) -> datetime | None:
     """When the ledger opened, or None. Read here, not from `vending.ledger`, which imports this module."""
-    if conn.execute("select to_regclass('ledger_entries')").fetchone()[0] is None:
+    if snapshot_reads.rows(conn, "select to_regclass('ledger_entries')")[0][0] is None:
         return None
-    row = conn.execute("select at from ledger_entries where kind = 'opening'").fetchone()
-    return None if row is None else row[0]
+    found = snapshot_reads.rows(conn, "select at from ledger_entries where kind = 'opening'")
+    return found[0][0] if found else None
 
 
 def receipts_count_from(conn: psycopg.Connection, start: datetime | None = None) -> datetime | None:
@@ -1152,7 +1152,8 @@ def receipt_lines(conn: psycopg.Connection) -> list[dict]:
     the money chart and the machine state's load dates all read this clock, so
     a line can't be in one figure at 10:05 and in another at 09:55.
     """
-    lines = _usable_door_times([dict(zip(_LINE_COLUMNS + _REQUEST_COLUMNS, row)) for row in conn.execute(
+    lines = _usable_door_times([dict(zip(_LINE_COLUMNS + _REQUEST_COLUMNS, row)) for row in snapshot_reads.rows(
+        conn,
         f"select {', '.join('l.' + c for c in _LINE_COLUMNS)}, {', '.join('r.' + c for c in _REQUEST_COLUMNS)}"
         " from purchase_lines l join purchase_requests r using (request_id) where r.status = 'fulfilled'"
         " order by l.request_id, l.line_no")])
@@ -1189,7 +1190,8 @@ def _receipts(conn: psycopg.Connection, lines: list[dict] | None = None) -> tupl
     """
     lines = counted_lines(conn, lines)
     kept = {(line["request_id"], line["line_no"]) for line in lines}
-    losses = [loss for loss in (dict(zip(_LOSS_COLUMNS, row)) for row in conn.execute(
+    losses = [loss for loss in (dict(zip(_LOSS_COLUMNS, row)) for row in snapshot_reads.rows(
+        conn,
         "select o.request_id, o.line_no, l.slot, o.location, o.sku, o.units, o.recorded_at"
         " from purchase_line_losses o join purchase_lines l using (request_id, line_no)"
         " join purchase_requests r using (request_id) where r.status = 'fulfilled'"))
@@ -1251,12 +1253,13 @@ def load_movements(conn: psycopg.Connection, lines: list[dict] | None = None, *,
     # stores every device's polls, so read only our machine's counters.
     # Cents and price too, to split a window that spans a product change (#97).
     end_sql, end_args = (" and p.started_at <= %s", (until,)) if until is not None else ("", ())
-    counters = conn.execute(
+    counters = snapshot_reads.rows(
+        conn,
         "select s.selection, p.started_at, s.lifetime_units, s.lifetime_sales_cents, s.price_cents"
         " from poll_selections s"
         " join polls p using (session_id) where p.device_id = %s and s.selection = any(%s)" + end_sql,
         (DEVICE_ID, slots, *end_args),
-    ).fetchall()
+    )
     return movements_from_receipts(lines, losses) + sales_from_counters(counters)
 
 

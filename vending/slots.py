@@ -80,6 +80,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
+from vending import snapshot_reads
+
 if TYPE_CHECKING:  # the constants are imported by pure code that runs without psycopg
     import psycopg
 
@@ -224,7 +226,7 @@ def ours_since(conn: psycopg.Connection) -> datetime | None:
     (`fall_cut`). Before the cut no selection was either team's, so an assignment read by then limits nothing.
     The row keeps no history of earlier assignments, so a change recorded after the cut (`record --replace`)
     limits every selection, not only those it added: none of them is shown to have been ours before it."""
-    row = conn.execute("select first_read_at from slot_assignment where id = 1").fetchone()
+    row = _first_read_at(conn)
     if row is None:
         return None
     return row[0] if row[0] > fall_cut() else None
@@ -238,8 +240,14 @@ def clock(conn: psycopg.Connection) -> datetime:
 
 
 def stored(conn: psycopg.Connection) -> Assignment | None:
-    row = conn.execute("select team, device_id, slots, last_checked_at from slot_assignment where id = 1").fetchone()
+    found = snapshot_reads.rows(conn, "select team, device_id, slots, last_checked_at from slot_assignment where id = 1")
+    row = found[0] if found else None
     return None if row is None else Assignment(row[0], row[1], tuple(row[2]), row[3])
+
+
+def _first_read_at(conn: psycopg.Connection) -> tuple[datetime] | None:
+    found = snapshot_reads.rows(conn, "select first_read_at from slot_assignment where id = 1")
+    return found[0] if found else None
 
 
 def assigned_at(conn: psycopg.Connection) -> datetime | None:
@@ -247,7 +255,7 @@ def assigned_at(conn: psycopg.Connection) -> datetime | None:
 
     `record` sets it when the assignment changes, so a run that started before it may have read other slots
     (`vending.agent.last_notes`)."""
-    row = conn.execute("select first_read_at from slot_assignment where id = 1").fetchone()
+    row = _first_read_at(conn)
     return None if row is None else row[0]
 
 

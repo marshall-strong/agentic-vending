@@ -21,6 +21,7 @@ deleting the row by hand, and saying why in the team's thread.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import sys
 from collections.abc import Callable
@@ -32,6 +33,7 @@ from psycopg.types.json import Jsonb
 
 from vending.planner import (AGREED_CEILING_CENTS, AGREED_WILDCARD_CAP_CENTS, AGREED_WILDCARD_CEILING_CENTS,
                              MAX_SALE_PRICE_CENTS)
+from vending import snapshot_reads
 from vending.pricing import PRICE_STEP_CENTS
 from vending.slots import COLUMNS, SHELVES, SlotsNotRecorded, our_slots
 
@@ -259,9 +261,10 @@ def set_halted(conn: psycopg.Connection, halted: bool, who: str, *,
 
 
 def get_value(conn: psycopg.Connection, key: str, default: Any = None) -> Any:
-    """One setting's JSON value, or `default` when the row is missing."""
-    row = conn.execute("select value from config where key = %s", (key,)).fetchone()
-    return default if row is None else row[0]
+    """One setting's JSON value, or `default` when the row is missing. A dashboard snapshot reads each
+    setting once (`vending.snapshot_reads`), so the value is a copy the caller may change."""
+    rows = snapshot_reads.rows(conn, "select value from config where key = %s", (key,))
+    return default if not rows else copy.deepcopy(rows[0][0])
 
 
 def set_value(conn: psycopg.Connection, key: str, value: Any, who: str) -> None:

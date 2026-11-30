@@ -116,7 +116,7 @@ from zoneinfo import ZoneInfo
 import psycopg
 from psycopg.types.json import Jsonb
 
-from vending import config, counters, db, stock
+from vending import config, counters, db, snapshot_reads, stock
 from vending.pricing import DEFAULT_TAX_PERCENT
 from vending.slots import DEVICE_ID, SlotsNotRecorded, assigned_at, our_slots
 from vending.start import EASTERN, START
@@ -394,7 +394,8 @@ def record_remittance(conn: psycopg.Connection, amount_usd: str | Decimal, by: s
 
 
 def entries(conn: psycopg.Connection, start: datetime | None = None, end: datetime | None = None) -> list[Entry]:
-    rows = conn.execute(
+    rows = snapshot_reads.rows(
+        conn,
         "select id, at, kind, amount_cents, detail, reference, recorded_by from ledger_entries"
         " where (%s::timestamptz is null or at >= %s) and (%s::timestamptz is null or at <= %s)"
         " order by at, id",
@@ -918,12 +919,13 @@ def _counter_rows(conn: psycopg.Connection, column: str, until: datetime) -> lis
     assert column in ("lifetime_sales_cents", "lifetime_units")
     # Our slots from the stored assignment: raises SlotsNotRecorded rather than count the wrong selections.
     slots = our_slots(conn)
-    return conn.execute(
+    return snapshot_reads.rows(
+        conn,
         f"select p.started_at, s.selection, s.{column} from poll_selections s"
         " join polls p using (session_id)"
         " where p.device_id = %s and p.crc_ok and s.selection = any(%s) and p.started_at <= %s",
         (DEVICE_ID, list(slots), until),
-    ).fetchall()
+    )
 
 
 def takings(conn: psycopg.Connection, since: datetime, until: datetime) -> Takings:
@@ -1210,8 +1212,9 @@ def visit_times(conn: psycopg.Connection, lines: list[dict] | None = None) -> li
         fee = DEFAULT_MIDWEEK_FEE_CENTS
     times = stock.request_times(stock.receipt_lines(conn) if lines is None else lines)
     return [(request_id, times.get(request_id, fulfilled_at), int(cents)) for request_id, fulfilled_at, cents in
-            conn.execute("select request_id, fulfilled_at, coalesce(visit_fee_cents, %s) from purchase_requests"
-                         " where off_cycle and status = 'fulfilled' order by request_id", (fee,))]
+            snapshot_reads.rows(conn, "select request_id, fulfilled_at, coalesce(visit_fee_cents, %s)"
+                                      " from purchase_requests where off_cycle and status = 'fulfilled'"
+                                      " order by request_id", (fee,))]
 
 
 def _inventory(counted: stock.Stock) -> tuple[Fraction | None, Fraction | None, bool]:

@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 import psycopg
 
-from vending import config, db, harness, ledger
+from vending import config, db, harness, ledger, snapshot_reads
 
 EASTERN = ZoneInfo(ledger.TIMEZONE)
 PURPOSES = ("live", "test")         # the harness's purposes
@@ -160,7 +160,7 @@ def parse_detail(detail: str) -> tuple[str, int | None, int | None]:
 
 
 def _has(conn: psycopg.Connection, table: str) -> bool:
-    return conn.execute("select to_regclass(%s)", (table,)).fetchone()[0] is not None
+    return snapshot_reads.rows(conn, "select to_regclass(%s)", (table,))[0][0] is not None
 
 
 def _price_calls(conn: psycopg.Connection, has_calls: bool) -> tuple[list[Call], set[int]]:
