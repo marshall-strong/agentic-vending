@@ -438,6 +438,27 @@ def test_an_amazon_receipt_prices_only_its_own_listing(coke, bought, takes):
         assert "no row for that store, pack and Amazon listing" in applied.skipped[0], applied
 
 
+@pytest.mark.parametrize("stored, bought, takes", [
+    ("https://A.CO/d/ReviewCode", "https://a.co/d/ReviewCode", True),       # the request sent it canonical
+    ("https://A.CO/d/ReviewCode", "https://A.CO/d/ReviewCode", True),       # the same spelling
+    ("https://A.CO/d/ReviewCode", "https://a.co/d/OtherCode", False),       # another short link
+    (LISTING_B, "https://WWW.AMAZON.COM/dp/B000000BBB", True),              # the same ASIN
+    (LISTING_B, "https://WWW.AMAZON.COM/dp/B000000AAA", False),             # another ASIN
+], ids=["canonical short link", "same spelling", "another short link", "same ASIN", "another ASIN"])
+def test_a_link_sent_in_its_canonical_form_still_prices_its_row(coke, stored, bought, takes):
+    """Fourth review: the request now sends a link as the bridge's `HttpUrl` writes it, so a stored
+    `https://A.CO/d/ReviewCode` went out as `https://a.co/d/ReviewCode`, and its receipt priced no row."""
+    table_row(coke, datetime(2026, 11, 6, 12, tzinfo=timezone.utc), store="Amazon", url=stored, expected=1349,
+              most=1500)
+    amazon_fill(coke, url=bought)
+    applied = receipt_prices.apply(coke, "r1", NOW)
+    o = row(coke)
+    if takes:
+        assert o.expected_cents == 1237 and len(applied.updated) == 1, applied
+    else:
+        assert o.expected_cents == 1349 and "no row for that store, pack and Amazon listing" in applied.skipped[0]
+
+
 def test_an_amazon_listing_switched_while_a_receipt_is_applied_is_kept(coke, schema_url):
     """Round 2, finding 4, under the write lock: a person switches the row from listing A to B while the receipt for
     A is applied. The hand change is dated before the receipt, so only the listing check guards it."""

@@ -59,14 +59,30 @@ INVALID_BODY = "purchase_body_invalid"
 _HTTP_URL = TypeAdapter(HttpUrl)
 
 
+def canonical_url(url: str) -> str | None:
+    """The link as the bridge's `HttpUrl` writes it (lower-case host, a space as %20), or None if it rejects it. The
+    one form two spellings of a link share: receipt pricing compares links this way (`vending.receipt_prices`)."""
+    try:
+        return str(_HTTP_URL.validate_python(url))
+    except ValidationError:
+        return None
+
+
 def bridge_url(url: str) -> tuple[str | None, str | None]:
-    """(the link as the bridge's `HttpUrl` normalises it, None), or (None, why it rejects it). The normalised form
-    must pass again, length included: it is what is sent."""
+    """The string to send for a link, decided once: (the wire string, None), or (None, why the bridge rejects it).
+
+    The canonical form (`canonical_url`) when it passes `HttpUrl` itself, length included; else the link as given,
+    which passed: percent-encoding can push a long link with accented characters over the 2,083 characters the raw
+    one fits in (fourth review). Refused only when the bridge rejects the link as given. Pure, so the preview and the
+    submit pick the same string and the hash holds."""
     try:
         normal = str(_HTTP_URL.validate_python(url))
-        _HTTP_URL.validate_python(normal)
     except ValidationError as error:
         return None, error.errors()[0]["msg"]
+    try:
+        _HTTP_URL.validate_python(normal)
+    except ValidationError:
+        return url, None
     return normal, None
 
 

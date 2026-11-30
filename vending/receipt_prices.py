@@ -73,7 +73,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from vending import planner, sourcing
+from vending import planner, purchase_schema, sourcing
 
 if TYPE_CHECKING:
     import psycopg
@@ -157,13 +157,15 @@ def from_this_receipt(o: sourcing.Option, request_id: str) -> bool:
 
 
 def listing(url: object) -> tuple[str, str] | None:
-    """Which Amazon listing a link names: its ASIN when it is an amazon.com product page, else the link as stored.
+    """Which Amazon listing a link names: its ASIN when it is an amazon.com product page, else the whole link.
 
     The ASIN is read only from the path of an http(s) link on amazon.com or one of its subdomains, so a search
-    link (`/s?k=/dp/B0...`) or another site's `/dp/` path is compared as the whole link."""
+    link (`/s?k=/dp/B0...`) or another site's `/dp/` path is compared as the whole link. Both sides are first put in
+    the canonical form the request sends them in (`purchase_schema.canonical_url`: a lower-case host, a space as
+    %20), so a stored `https://A.CO/d/X` matches the `https://a.co/d/X` the bridge echoes (fourth review)."""
     if not isinstance(url, str) or not url.strip():
         return None
-    text = url.strip()
+    text = purchase_schema.canonical_url(url.strip()) or url.strip()
     try:
         parts = urlsplit(text)
         host = (parts.hostname or "").lower()

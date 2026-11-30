@@ -187,11 +187,13 @@ to 500 characters) and `lines`, one per slot.
   2,083, pack description 100, slot 8, note 500; the store names; packs 1-20, units per pack
   1-60, back-stock units 1-200, at most 40 lines; the money ranges; no extra fields). A test
   checks the rules against the file. A link is the bridge's own rule, pydantic's `HttpUrl`
-  (the bridge is FastAPI): never stricter than the bridge. The planner sends each link as
-  `HttpUrl` normalises it (a space as `%20`, a unicode host as punycode), so the preview's hash
-  and the submit carry the same link, and refuses a primary (at the preview) or drops a backup
-  only for a link `HttpUrl` rejects: no host, not http(s), a bad port, or over 2,083 characters
-  as sent. `python -m vending.purchase_schema sourcing` checks every sourcing row this way, read
+  (the bridge is FastAPI): never stricter than the bridge. The string sent is decided once
+  (`purchase_schema.bridge_url`): the link as `HttpUrl` writes it (a lower-case host, a space as
+  `%20`, a unicode host as punycode) when that passes, length included; else the link as given,
+  which passed (percent-encoding can push a long accented link over 2,083 characters). So the
+  preview's hash and the submit carry the same link. A primary is refused (at the preview), or a
+  backup dropped, only for a link `HttpUrl` rejects as given: no host, not http(s), a bad port,
+  or over 2,083 characters. Receipt pricing compares links in the same canonical form. `python -m vending.purchase_schema sourcing` checks every sourcing row this way, read
   only. The planner drops a backup whose choice wouldn't fit (`alternate_dropped`). The submit, before the attempt is saved, and the client, before any
   byte is written, refuse a body that wouldn't fit (`purchase_body_invalid`) or that has a
   same-SKU alternate (`same_sku_alternate`), checked as the JSON that would be sent.

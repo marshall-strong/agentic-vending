@@ -101,8 +101,9 @@ no web access is needed, and the price is never older than our last purchase of 
   together first.
 - **Which row.** Every row with the same SKU, store and pack size, primary or alternate. For
   Amazon the listing must match too: the link the request asked for and the row's link name the
-  same ASIN. The ASIN is read only from a product page path (`/dp/ASIN`, `/gp/product/ASIN`) on an
-  amazon.com address. Any other link must be exactly the row's link. So a receipt from an old
+  same ASIN. Both links are compared as the bridge's `HttpUrl` writes them (`purchase_schema.canonical_url`), the
+  form the request sends, so a stored `https://A.CO/d/X` matches the `https://a.co/d/X` that went out. The ASIN is
+  read only from a product page path (`/dp/ASIN`, `/gp/product/ASIN`) on an amazon.com address. Any other link must be the row's link, in that canonical form. So a receipt from an old
   listing never prices the listing that replaced it. A request whose Amazon link isn't text gives
   no price for that line, and the sync goes on. Its price and `checked` date change: the date is when the worker
   resolved the line. `checked_by` becomes `receipt`, and the note names the request. The store,

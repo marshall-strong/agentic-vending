@@ -73,6 +73,24 @@ def test_a_pydantic_model_of_the_bridges_choice_agrees(url, takes):
     assert theirs == takes == (ps.choice_problems(dict(CHOICE, url=url)) == [])
 
 
+LONG_ACCENTED = "https://www.walmart.com/ip/" + "é" * 350      # 377 characters; 2,127 percent-encoded
+
+
+def test_a_long_accented_link_is_sent_as_given_when_its_canonical_form_is_too_long():
+    """Fourth review: the raw link passes `HttpUrl`, but its percent-encoded form is 2,127 characters, and the
+    previous head refused the primary for it (`bad_sourcing`, no hash). The wire string is decided once: the
+    canonical form when it fits, else the link as given, which the bridge takes."""
+    assert len(LONG_ACCENTED) == 377 and len(ps.canonical_url(LONG_ACCENTED)) == 2127
+    assert ps.bridge_url(LONG_ACCENTED) == (LONG_ACCENTED, None)
+    assert ps.choice_problems(dict(CHOICE, url=LONG_ACCENTED)) == []
+    given = Sourcing(PICKLE, PurchaseOption("Walmart", 12, "29.99", url=LONG_ACCENTED))
+    plans = [plan_restock(current(slots=EMPTY_17), desired(pickle_17(), sourcing=[given]), CONFIG, TUESDAY)
+             for _ in range(2)]
+    assert all(p.ok for p in plans) and plans[0].plan_hash == plans[1].plan_hash
+    assert plans[0].request()["lines"][0]["primary"]["url"] == LONG_ACCENTED
+    assert ps.problems(plans[0].request()) == []
+
+
 def test_a_whole_valued_number_is_an_integer_and_a_fraction_or_boolean_is_not():
     """Third review: OpenAPI 3.1 (JSON Schema) counts 1.0 as an integer."""
     assert ps.choice_problems(dict(CHOICE, packs=1.0, units_per_pack=12.0)) == []
