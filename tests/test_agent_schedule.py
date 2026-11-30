@@ -1211,3 +1211,52 @@ def test_two_windows_with_the_same_start_are_one_run_with_the_later_cutoff(schem
     [(due, _, outcome, _, _)] = rows(conn)
     assert (due, outcome) == (at(WED, 14), "skipped")
     assert conn.execute("select latest_at from agent_schedule").fetchone()[0] == at(WED, 15)
+
+
+# #272: a rehearsal before the real ledger opening isn't the competition, so its failure doesn't count.
+
+def test_a_scheduled_failure_before_the_opening_is_info_not_a_problem(schema_url, conn):
+    from vending import ledger
+
+    opened = at(WED - timedelta(days=4), 20)            # Sat 28 Nov, 8 PM ET
+    _row(conn, at(WED - timedelta(days=7), 14), "failed")
+    _row(conn, at(WED - timedelta(days=6), 14), "missed")
+    _row(conn, at(WED - timedelta(days=5), 14), "halted")
+    ledger.record(conn, "opening", 60000, "opening capital", "test", at=opened)
+    lines = attention(conn, opened + timedelta(days=1))
+    # Only the newest row shows, as Info; the other two drop out of the last week's problems.
+    assert [level for level, _ in lines] == ["info"]
+    assert "was halted" in lines[0][1] and "Before the ledger opening" in lines[0][1]
+    assert dashboard.verdict([{"level": level} for level, _ in lines]) == "ok"
+
+
+def test_a_scheduled_failure_after_the_opening_still_counts(schema_url, conn):
+    from vending import ledger
+
+    opened = at(WED - timedelta(days=4), 20)
+    ledger.record(conn, "opening", 60000, "opening capital", "test", at=opened)
+    _row(conn, at(WED - timedelta(days=7), 14), "failed")      # before: development
+    _row(conn, at(WED, 14), "failed")                         # after: the competition
+    lines = attention(conn, at(WED, 23))
+    assert [level for level, _ in lines] == ["bad"]
+    assert "Wed 02 Dec, 2:00 PM ET failed" in lines[0][1] and "Before the ledger opening" not in lines[0][1]
+
+
+def test_before_any_opening_a_scheduled_failure_is_still_a_problem(schema_url, conn):
+    """The development period keeps today's rule: with no opening, nothing is before it."""
+    _row(conn, at(WED - timedelta(days=7), 14), "failed")
+    [(level, text)] = attention(conn, at(WED - timedelta(days=4), 12))
+    assert level == "bad" and "failed" in text
+
+
+def test_a_submission_a_rehearsal_may_have_sent_still_counts_after_the_opening(schema_url, conn):
+    """What a person must settle stays a Problem, however early the run was."""
+    from vending import ledger
+
+    due = at(WED - timedelta(days=7), 14)
+    _row(conn, due, "failed")
+    conn.execute("insert into purchase_submissions (at, plan_hash, body, status, schedule_due)"
+                 " values (%s, 'h', '{}', 'unknown', %s)", (due, due))
+    ledger.record(conn, "opening", 60000, "opening capital", "test", at=at(WED - timedelta(days=4), 20))
+    lines = attention(conn, at(WED - timedelta(days=3), 12))
+    assert [level for level, _ in lines] == ["bad"] and "May have sent" in lines[0][1]

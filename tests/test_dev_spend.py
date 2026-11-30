@@ -404,3 +404,25 @@ def test_dashboard_spendable_uses_recorded_spend_until_real_opening(conn):
     assert data["since"] == "12 Nov 2026" and data["unconfirmed"] == "$0.2500"
     page = dashboard.render(snap)
     assert "Recorded spend since 12 Nov 2026" in page and "$0.25 / $90.00" in page
+
+
+def test_development_spend_stays_visible_after_the_opening_apart_from_the_600(conn):
+    """#272: development spend has its own line all quarter; the money panel and Spendable stay competition-only."""
+    from vending import dashboard
+
+    add(conn, et(25), cost="0.40")                                  # development, before the opening
+    opening(conn)
+    add(conn, OPEN + timedelta(hours=2), cost="0.15", run="r2")     # a test call after it
+    snap = dashboard.snapshot(conn, NOW)
+    data = snap["development_spend"]["data"]
+    assert data["opened"] is True and data["to_opening"] == "$0.40" and data["after_opening"] == "$0.15"
+    assert data["total"] == "$0.55"                                 # a rehearsal after the opening is development too
+    page = dashboard.render(snap, charts={"spend": "/dashboard/spend"})
+    dev = page.split('<section id="dev-spend">', 1)[1].split("</section>", 1)[0]
+    assert "Development spend" in dev and "not from the $600" in dev and "$0.55</b> of the $85.00" in dev
+    assert "To the ledger's opening: $0.40" in dev and "since the opening (rehearsals, re-prices): $0.15" in dev
+    assert '<a href="/dashboard/spend">' in dev
+    cell = dashboard._status_bar(snap).split("Spendable", 1)[1].split("</div>")[0]
+    assert "$0.55" not in cell and "/ $85.00" not in cell        # the cell is the competition balance
+    money = page.split('<section id="money">', 1)[1].split("</section>", 1)[0]
+    assert not any(f in money for f in ("$0.55", "$0.40", "$0.15"))

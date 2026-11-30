@@ -404,11 +404,13 @@ def test_live_dashboard_uses_opening_for_calls_purchases_and_stock(conn, page_co
     assert snap["recent_calls"]["data"]["failed"] == 0
     assert not any("was rejected" in item["text"] for item in snap["attention"])
     assert "day-one-pending" in page and "REAL-CATALOG-APPROVAL" in page
-    assert [r["id"] for r in snap["runs"]["data"]] == [live, early_live]
+    # Once the opening has passed, a live run from before it is a test run too (#272): hidden and counted.
+    assert [r["id"] for r in snap["runs"]["data"]] == ([live] if opened else [live, early_live])
     assert ("LIVE-CALL" in body) is opened and "LIVE-STEP" in body
     assert ("LIVE-DRINK" in page) is opened and ("day-one-receipt" in body) is opened
     assert snap["money"]["data"]["committed"]["unsettled"] == (0 if opened else 2)
-    assert f"{2 * (dashboard.RUN_ROWS + (1 if opened else 2))} test runs and 2 test purchases" in page
+    hidden = 2 * (dashboard.RUN_ROWS + 1) + 1 if opened else 2 * (dashboard.RUN_ROWS + 2)
+    assert f"{hidden} test runs and 2 test purchases" in page
 
 
 def test_standalone_routes_scope_reassigned_slots_and_redact_failed_steps(served, conn):
@@ -1144,8 +1146,8 @@ def test_fill_checks_skip_first_fill_rows(conn, page_conn, open_ledger, monkeypa
     saved_row = {"slot": first_fill, "product": "Plain can", "units": 4,
                  "fill_check": "fills 4 of 8: 4 spaces empty"}
 
-    def combined_plan(connection, ours, now, assignment_at):
-        result = weekly_plan(connection, ours, now, assignment_at)
+    def combined_plan(connection, ours, now, assignment_at, **kwargs):
+        result = weekly_plan(connection, ours, now, assignment_at, **kwargs)
         result["slots"] = [dict(saved_row) if row["slot"] == first_fill else row for row in result["slots"]]
         return result
 
@@ -2075,3 +2077,51 @@ def test_the_halted_banner_reports_the_switch_as_it_is_now(conn, page_conn, open
     conn.execute("update config set value = 'false' where key = 'halted'")
     [alert] = dashboard.snapshot(page_conn, MONDAY)["alerts"]
     assert alert["text"] == f"Run #{run} ended halted. The halt switch is off now."
+
+
+# --- #272: every run before the real opening is a test once it has passed -----------------------
+
+def test_after_the_opening_runs_before_it_are_hidden_whatever_their_mode(conn, page_conn, monkeypatch):
+    from vending import agent_schedule
+
+    opened = MONDAY - timedelta(days=1)
+    ledger.record(conn, "opening", 60000, "opening capital", "test", at=opened)
+    early = conn.execute("insert into agent_runs (mode, started_at) values ('live', %s) returning id",
+                         (opened - timedelta(days=3),)).fetchone()[0]
+    agent_runs.finish(conn, early, "submitted", plan=plan({"slot": TEST_SLOTS[0], "keep": True}))
+    conn.execute("insert into agent_runs (mode, started_at, finished_at, status) values ('dry-run', %s, %s, 'failed')",
+                 (opened - timedelta(days=2), opened - timedelta(days=2)))
+    first = datetime(2026, 12, 3, 17, tzinfo=timezone.utc)       # Thu 3 Dec, 12:00 PM ET
+    syncs = {"agent_schedule": {"mode": "live", "next_at": first.isoformat(), "last": None}}
+    snap = dashboard.snapshot(page_conn, MONDAY, syncs=syncs)
+    assert snap["status"]["latest_run"] is None and snap["status"]["last_finished"] is None
+    assert snap["runs"]["data"] == [] and snap["runs"]["hidden_tests"]["runs"] == 2
+    assert snap["plan"]["data"] is None                         # the test run's plan isn't the next restock
+    agent = status_cells(snap)[0]
+    assert "No live run yet" in agent and "next scheduled run" in agent and "Thu 3 Dec, 12:00 PM ET" in agent
+    assert f"run #{early}" not in agent
+    assert "2 test runs and 0 test purchases from before the opening" in dashboard.render(snap)
+
+    # Without the worker's /health, the hint comes from this machine's schedule settings, or isn't given.
+    monkeypatch.setattr(agent_schedule, "schedule", lambda: agent_schedule.Schedule(
+        "live", (agent_schedule.Entry(3, datetime.min.time().replace(hour=12), datetime.min.time().replace(hour=20)),),
+        datetime(2026, 12, 3).date()))
+    assert "Thu 3 Dec, 12:00 PM ET" in status_cells(dashboard.snapshot(page_conn, MONDAY))[0]
+    monkeypatch.setattr(agent_schedule, "schedule", lambda: None)
+    agent = status_cells(dashboard.snapshot(page_conn, MONDAY))[0]
+    assert "No live run yet" in agent and "next scheduled run" not in agent
+
+    # The first run after the opening is the latest run, and the one before it isn't compared against.
+    live = _live_run(conn)
+    agent_runs.finish(conn, live, "submitted", plan=plan({"slot": TEST_SLOTS[0], "keep": True}))
+    snap = dashboard.snapshot(page_conn, MONDAY)
+    assert snap["status"]["latest_run"]["id"] == live
+    assert [r["id"] for r in snap["runs"]["data"]] == [live] and not snap["runs"]["data"][0]["compared"]
+    assert snap["plan"]["data"]["run"]["id"] == live and snap["plan"]["data"]["previous_run"] is None
+    assert "No live run yet" not in status_cells(snap)[0]
+
+
+def test_before_the_opening_the_agent_cell_still_says_no_run_recorded(conn, page_conn):
+    snap = dashboard.snapshot(page_conn, MONDAY)
+    agent = status_cells(snap)[0]
+    assert "no run recorded yet" in agent and "No live run yet" not in agent
