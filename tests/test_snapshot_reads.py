@@ -6,7 +6,11 @@ nothing outside a snapshot (the agent, the planner, the ledger's writes, other p
 
 from __future__ import annotations
 
+import asyncio
 import collections
+import contextvars
+from datetime import timedelta
+from decimal import Decimal
 from unittest import mock
 
 import psycopg
@@ -72,6 +76,37 @@ def test_a_failed_read_is_read_again():
     assert conn.calls[("select 1", "None")] == 2
 
 
+def test_a_context_copied_inside_a_snapshot_reads_the_database_once_it_ends():
+    """An asyncio task or `copy_context()` made during the snapshot keeps the snapshot's context. Once the
+    snapshot ends (its transaction is over, and a writer may have committed), it must not get the old rows."""
+    conn = FakeConnection()
+    with snapshot_reads.sharing(conn):
+        snapshot_reads.rows(conn, "select 1")
+        copied = contextvars.copy_context()
+        assert copied.run(snapshot_reads.rows, conn, "select 1") == [("select 1", 1)]
+    assert copied.run(snapshot_reads.rows, conn, "select 1") == [("select 1", 2)]
+    assert copied.run(snapshot_reads.rows, conn, "select 1") == [("select 1", 3)]
+
+
+def test_a_task_started_inside_a_snapshot_reads_the_database_once_it_ends():
+    conn = FakeConnection()
+    later = asyncio.Event()
+
+    async def run():
+        with snapshot_reads.sharing(conn):
+            snapshot_reads.rows(conn, "select 1")
+            task = asyncio.get_running_loop().create_task(wait_then_read())
+            await asyncio.sleep(0)          # the task starts with the snapshot's context
+        later.set()
+        return await task
+
+    async def wait_then_read():
+        await later.wait()
+        return snapshot_reads.rows(conn, "select 1")
+
+    assert asyncio.run(run()) == [("select 1", 2)]
+
+
 def test_a_shared_setting_is_a_copy_the_caller_may_change():
     from vending import config
 
@@ -107,14 +142,47 @@ def _snapshot(reader, public: bool) -> dict:
     return dashboard.snapshot(reader, make.AS_OF, public=public, syncs=make.sync_round())
 
 
+def _assert_healthy(snap: dict) -> None:
+    """The panels the shared reads feed each drew something, so two snapshots can't agree by both losing one."""
+    def data(name: str):
+        assert snap[name]["ok"], (name, snap[name].get("why"))
+        return snap[name]["data"]
+
+    assert data("money")["balance"] is not None and data("money")["capital"] is not None
+    assert data("plan")["slots"]
+    assert data("runs")
+    assert data("report_cards")["weeks"]
+    assert data("stock")["slots"] and data("stock")["closet"]
+    assert data("price_checks")["drinks"]
+    assert data("development_spend")["total"] is not None
+    assert data("leaderboards")["since_opening"]
+    assert data("sales")["slots"]
+
+
 @pytest.mark.parametrize("public", [True, False])
 def test_the_page_is_the_same_with_and_without_sharing(seeded, monkeypatch, public):
     _, reader = seeded
     shared = _snapshot(reader, public)
     monkeypatch.setattr(snapshot_reads, "ENABLED", False)
     alone = _snapshot(reader, public)
+    _assert_healthy(shared)
+    _assert_healthy(alone)
     assert dashboard.to_json(shared) == dashboard.to_json(alone)
     assert dashboard.render(shared) == dashboard.render(alone)
+
+
+def test_the_next_snapshot_on_the_same_connection_sees_a_committed_change(seeded):
+    """Nothing shared outlives its snapshot: a ledger entry committed between two snapshots on one reader
+    connection is in the second."""
+    from vending import ledger
+
+    writer, reader = seeded
+    before = _snapshot(reader, True)["money"]["data"]
+    ledger.record(writer, "capital", 1000, "test capital", "test", at=make.AS_OF - timedelta(hours=1))
+    after = _snapshot(reader, True)["money"]["data"]
+    # The panel's money is dollars as exact text.
+    assert Decimal(after["capital"]) - Decimal(before["capital"]) == Decimal("10.00")
+    assert Decimal(after["balance"]) - Decimal(before["balance"]) == Decimal("10.00")
 
 
 def _queries(reader, public: bool = True) -> collections.Counter:

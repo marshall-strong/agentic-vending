@@ -292,9 +292,7 @@ def our_slots(conn: psycopg.Connection, now: datetime | None = None) -> tuple[st
         lock = lock_at()
     except settings.SettingsError as error:
         raise SlotsNotRecorded(f"Our slots can't be read: {error}") from error
-    # A check at or after the lock passes whatever the time, so the clock is read only when it could refuse.
-    confirmed = found.last_checked_at is not None and found.last_checked_at >= lock
-    if not confirmed and (now or clock(conn)) >= lock and found.last_checked_at < lock:
+    if (now or clock(conn)) >= lock and found.last_checked_at < lock:
         raise SlotsNotRecorded(
             "The competition has started, but the final server assignment has not been confirmed. "
             "Before reading selections, run: python -m vending.slots check (or, if the bridge is down, "
