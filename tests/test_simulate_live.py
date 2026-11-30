@@ -79,8 +79,8 @@ def _export() -> dict:
                      "expected_cents": p["expected_cents"], "max_cents": sourcing.default_max(p["expected_cents"]),
                      "url": f"https://www.amazon.com/dp/B0TEST{i:04d}", "pack_description": None, "checked_at": CHECKED.isoformat(),
                      "checked_by": "Test Checker", "note": None, "updated_at": CHECKED.isoformat(), "stock": None})
-    # Plan #8's case on 25 Nov: an alternate whose most-we-pay is 2 cents over the pick's, so the fill's first
-    # submit is refused (pick_deviation) and a person sends it with --accept-deviations.
+    # Plan #8's case on 25 Nov: a same-drink alternate whose most-we-pay is 2 cents over the pick's. It refused the
+    # fill's first submit (pick_deviation); since #270 it is never sent, so it refuses nothing.
     coke = rows[1]
     rows.append(dict(coke, rank="alternate", store="Walmart", url="https://www.walmart.com/ip/coke/123",
                      max_cents=coke["max_cents"] + 2))
@@ -88,8 +88,8 @@ def _export() -> dict:
                for p in world.PRODUCTS if p.sku in {r["sku"] for r in rows}]
     catalog.append({"sku": NEW, "name": "Olipop Vintage Cola 12 oz can", "line": "Olipop", "flavor": "Vintage Cola",
                     "size": "12 oz can", "delisted_at": None})
-    # The go-live re-price's find of Red Bull at Walmart, read by the check model: Saturday's backups step gives the
-    # Red Bull lines it as their alternate.
+    # The go-live re-price's find of Red Bull at Walmart, read by the check model. The same drink at another store is
+    # no backup (#270), so Saturday's backups step leaves it alone.
     lookups = [{"id": 1, "at": CHECKED.isoformat(), "sku": "REDBULL-ORIGINAL-8_4CAN", "store": "Walmart",
                 "kind": "search", "asked_min": 24, "asked_max": 24, "units_per_pack": 24, "price_cents": 3299,
                 "url": "https://www.walmart.com/ip/red-bull-24/456", "stock": "in_stock", "outcome": "found",
@@ -213,18 +213,19 @@ def test_the_first_week_runs_from_the_picked_plan_and_the_workers_scheduler(sche
                 live.configure(conn)
                 steps = live.day_one(conn, st, data, say=lambda *_: None)
             assert steps["ledger_open"]["exit"] == 0 and steps["submit"]["exit"] == 0, steps
-            # Saturday's backups step runs before the preview (docs/sourcing.md): it lowers the Walmart Coca-Cola
-            # alternate's max to the pick's (C4), so the first submit isn't refused, and gives Red Bull a backup.
+            # Saturday's backups step runs before the preview (docs/sourcing.md). Every drink here is pooled over
+            # five slots, so no line can take a substitute, and the same drink at another store is never a backup:
+            # the bridge refuses it (#270). The stored Walmart Coca-Cola alternate is dropped, so it can't put the
+            # first submit over the pick (pick_deviation) either, and the request sends no alternate.
             assert steps["alternates"]["exit"] == 0, steps["alternates"]
             assert "refused_first" not in steps and "--accept-deviations" not in steps["submit"]["argv"], steps
             [filed] = st.bridge.requests.values()
-            backups = {(ln.get("primary") or {}).get("sku"): (ln.get("alternate") or {}).get("store")
-                       for ln in filed.body["lines"]}
-            assert backups["REDBULL-ORIGINAL-8_4CAN"] == "Walmart" and backups["COCA-ORIGINAL-20BOT"] == "Walmart"
+            assert all("alternate" not in ln for ln in filed.body["lines"]), filed.body
+            assert any(w.startswith("alternate_same_sku_dropped: ") for w in steps["preview"]["warnings"])
             from vending.simulate import summary as summary_mod
             kept = summary_mod.rehearsal({"day_one": steps})["day_one"]["backups"]
-            assert kept["exit"] == 0 and kept["lines"] == 3 and kept["with_backup_after"] == 2, kept
-            assert kept["same_drink"] == 2 and kept["substitute"] == 0 and not kept["refused"], kept
+            assert kept["exit"] == 0 and kept["lines"] == 3 and kept["with_backup_after"] == 0, kept
+            assert kept["substitute"] == 0 and not kept["refused"], kept
             assert all(isinstance(v, (int, float, bool)) for v in kept.values()), kept
             assert filed.submitted_at == live.FILL_AT
             assert conn.execute("select purpose from purchase_submissions").fetchall() == [("fill",)]

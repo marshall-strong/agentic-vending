@@ -10,7 +10,6 @@ psycopg = pytest.importorskip("psycopg")
 from psycopg.types.json import Jsonb  # noqa: E402
 
 from tests.conftest import TEST_SLOTS, open_in  # noqa: E402
-from tests.test_alternates import lookup  # noqa: E402
 from tests.test_desired_state import CATALOG, fake  # noqa: E402,F401  (a fixture)
 from tests.test_fill import NOW, OPENED  # noqa: E402
 from tests.test_server import db  # noqa: E402,F401  (a fixture)
@@ -117,13 +116,11 @@ def test_a_drink_at_the_limit_is_not_picked_even_when_cheapest(db, fake, schema_
 
 def test_a_stored_substitute_released_later_in_the_run_does_not_block_an_earlier_line(
         db, fake, schema_url, capsys):  # noqa: F811
-    """Sol, #268: LINE2 and LINE3 have CHEAP stored, and LINE3 then gets a same-drink backup, so CHEAP backs one
-    line. LINE1, judged before them, still gets CHEAP: only lines already judged in the run count."""
+    """Sol, #268: LINE2 and LINE3 have CHEAP stored. LINE1, judged before them, still gets CHEAP: only lines already
+    judged in the run count. LINE3, judged after LINE1 and LINE2, then loses CHEAP to the limit."""
     plan_id = seed(db, fake)
-    sourcing.set_option(db, row("LINE3", PRICE["LINE3"], store="Costco"), NOW)
-    lookup(db, "LINE3", "Walmart", 12, 1050)
     store(db, plan_id, LINE2="CHEAP", LINE3="CHEAP")
     assert run(schema_url, fake, "--write", "--by", "Test Runner") == 0, capsys.readouterr().err
     subs = stored(db)
-    assert subs["LINE1"] == "CHEAP" and subs["LINE2"] == "CHEAP" and "LINE3" not in subs
-    assert sourcing.options_for(db, ["LINE3"])[-1].store == "Walmart"
+    assert subs["LINE1"] == "CHEAP" and subs["LINE2"] == "CHEAP" and subs["LINE3"] != "CHEAP"
+    assert max(shares(subs).values()) <= alternates.SUBSTITUTE_SHARE_MAX

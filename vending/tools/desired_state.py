@@ -35,7 +35,9 @@ class PurchaseOption(BaseModel):
 class Sourcing(BaseModel):
     product: str
     primary: PurchaseOption
-    alternate: PurchaseOption | None = None
+    alternate: PurchaseOption | None = Field(None, description=(
+        "Never sent: it is the same product, and the bridge refuses an alternate that is the primary's product "
+        "even at another store. The plan drops it and warns alternate_same_sku_dropped"))
     extra_units_to_closet: int = Field(0, ge=0)
 
 

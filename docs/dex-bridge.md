@@ -170,13 +170,21 @@ to 500 characters) and `lines`, one per slot.
   closet, with its `sale_price`. The bridge doesn't check that we have them.
 - **Every choice carries a `sale_price`:** tax included, steps of 0.05, at most $10.00.
   Money can be a number or a string (`2.95` or `"2.95"`).
-- **The alternate has its own `sku` and `sale_price`,** so it can be a different product
-  at a different price.
+- **The alternate must be a different product (SKU) from the primary.** The same drink at
+  another store, or in another pack, is refused: `422 invalid_lines` with
+  `alternate_same_as_primary` ("the alternate must be a different product from the primary"),
+  and the whole request with it. We read the code as "the same listing" until the day-one fill
+  was refused for 12 such lines on 28 Nov (#270). The alternate has its own `sku` and
+  `sale_price`, so it is another drink at its own price. Our planner never sends a same-SKU
+  alternate: it drops it before any bridge call and says so with the warning
+  `alternate_same_sku_dropped` (`vending.planner`), so the preview shows what the submit sends.
+  Our only alternates are substitutes (`fill_substitutes`, `python -m vending.alternates`).
 - **`change_product` must be `true` exactly when the choice isn't what the slot holds now.**
   An empty slot accepts either.
 - **Every line is checked at once.** A `422 invalid_lines` lists every problem, each with
   an `error_type`: `duplicate_slot`, `unknown_slot`, `slot_not_owned`, `unknown_sku`,
-  `product_not_orderable`, `alternate_same_as_primary`, `unacknowledged_product_change`,
+  `product_not_orderable`, `alternate_same_as_primary` (the alternate's SKU is the primary's),
+  `unacknowledged_product_change`,
   `unexpected_product_change`.
 - **`429 too_many_open_requests`** means we must wait for earlier requests to be decided.
   The spec doesn't say how many may be open.

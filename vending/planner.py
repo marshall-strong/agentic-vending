@@ -96,6 +96,11 @@ BACK_STOCK = "back_stock"
 # is a cost of units this visit loads: the closet's lots drawn, or a purchase option's max per unit.
 ON_HAND = "on hand"
 
+# The bridge refuses a line whose alternate is the same product (SKU) as its primary, even at another store
+# (`422 invalid_lines`, `alternate_same_as_primary`; #270), and a second refusal in a day locks submissions until
+# midnight. So the planner drops such an alternate, sends the line without it, and warns with this code.
+ALTERNATE_SAME_SKU_DROPPED = "alternate_same_sku_dropped"
+
 # A price as the agent or the database hands it over. See `to_cents`.
 Price = str | Decimal | int
 
@@ -507,8 +512,11 @@ class _Option:
 @dataclass
 class _Source:
     primary: _Option
-    alternate: _Option | None
+    alternate: _Option | None              # only another drink (a substitute): see `same_drink`
     extras: int
+    # An alternate of the line's own drink, dropped unchecked: the bridge refuses the whole request for one, at
+    # another store or not (#270). The sourcing table's alternate is always one (one row per SKU and rank).
+    same_drink: PurchaseOption | None = None
 
 
 @dataclass
@@ -662,16 +670,23 @@ def plan_restock(current: CurrentState, desired: DesiredState, config: Config,
             extra = source.extras
             extras_placed.add(s.product)
         fed = feeds.get(s.slot, ())
-        if source.alternate is not None and source.alternate.sku is not None:
-            if why := _substitute_problem(s, source.alternate.sku, fed, active, capacities, slots, config):
+        backup = source.alternate
+        if source.same_drink is not None:
+            warnings.append(
+                f"{ALTERNATE_SAME_SKU_DROPPED}: slot {s.slot}: the alternate for {s.product} "
+                f"({source.same_drink.store} {source.same_drink.units_per_pack}-pack) is the same product as the "
+                f"primary, which the bridge refuses (alternate_same_as_primary), so the line is sent without it; "
+                f"only another drink can be an alternate")
+        if backup is not None:
+            if why := _substitute_problem(s, backup.sku, fed, active, capacities, slots, config):
                 refusals.append(Refusal("bad_sourcing", (
-                    f"slot {s.slot}: the alternate {source.alternate.sku} for {s.product} {why}"), s.slot))
+                    f"slot {s.slot}: the alternate {backup.sku} for {s.product} {why}"), s.slot))
         short = s.shortfall + sum(f.from_back_stock for f in fed)
         primary = _size(source.primary, short, extra)
-        alternate = source.alternate and _size(source.alternate, short, extra)
+        alternate = backup and _size(backup, short, extra)
         s.purchase = Purchase(s.shortfall, primary, alternate, tuple((f.slot, f.from_back_stock) for f in fed))
         for label, option, planned in (("primary", source.primary, primary),
-                                       ("alternate", source.alternate, alternate)):
+                                       ("alternate", backup, alternate)):
             if option is None:
                 continue
             part = FloorPart(
@@ -1098,7 +1113,11 @@ class _Sources:
     def _parse(self, s: Sourcing, from_table: bool) -> _Source | None:
         problems: list[str] = []
         primary = self._option(s.primary, "primary", problems)
-        alternate = s.alternate and self._option(s.alternate, "alternate", problems)
+        # A same-drink alternate is dropped before it is checked, so it can't refuse anything either (#270).
+        same_drink = s.alternate if s.alternate is not None and s.alternate.sku in (None, s.product) else None
+        alternate = None
+        if s.alternate is not None and same_drink is None:
+            alternate = self._option(s.alternate, "alternate", problems)
         if isinstance(s.extra_units_to_closet, bool) or not isinstance(s.extra_units_to_closet, int) \
                 or s.extra_units_to_closet < 0:
             problems.append(f"extra_units_to_closet must be a whole number, not {s.extra_units_to_closet!r}")
@@ -1123,7 +1142,7 @@ class _Sources:
                     f"{whose} {_dollars(option.expected_cents)}, so the worker couldn't buy it; "
                     f"raise the max, or give expected_price_per_pack if you know the pack costs less")))
                 return None
-        return _Source(primary, alternate, s.extra_units_to_closet)
+        return _Source(primary, alternate, s.extra_units_to_closet, same_drink)
 
     def _option(self, o: PurchaseOption, label: str, problems: list[str]) -> _Option | None:
         before = len(problems)
@@ -1296,8 +1315,6 @@ def _substitute_problem(s: _Slot, sku: str, fed: tuple, active: set[str], capaci
     under a `change_product` false, outside the floor and the column count. It must fit a column whose capacity is
     known. And the wildcard's drink must stay in one slot: the wildcard's substitute can't be another slot's drink,
     and no other slot's substitute can be the wildcard's."""
-    if sku == s.product:
-        return "is the line's own drink; leave its sku out"
     if sku not in active:
         return "is not active in the catalog"
     if fed:

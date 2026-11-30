@@ -61,7 +61,7 @@ python -m vending.fill --submit --hash HASH --accept-deviations --by NAME   # se
    cutoff is Sun 29 Nov 23:59.
 3. Read "Differs from the pick", if the preview shows it. The command buys from the sourcing table's
    checked rows, so a product can come out in another pack size, another number of packs or units, or
-   a higher most-we-pay cost than the pick. The stocker may buy a product's alternate instead of its
+   a higher most-we-pay cost than the pick. The stocker may buy a line's substitute instead of its
    primary, so each is compared on its own. Each one that differs is listed, with what the pick buys
    and what that choice buys. The send refuses with `pick_deviation` unless you add
    `--accept-deviations`, and `action_log` records the flag and the list. Or load and pick a revised plan.
@@ -75,8 +75,10 @@ python -m vending.fill --submit --hash HASH --accept-deviations --by NAME   # se
    from another plan or assignment never sends this one. The hash does not cover spendable cash or
    the price ceiling. Those are checked again at the send, right before the POST (below).
 
-**Substitutes.** A line with no same-drink alternate may buy another drink instead, stored for the picked plan in
-`fill_substitutes` (migration 039) by `python -m vending.alternates` ([`sourcing.md`](sourcing.md)).
+**Substitutes.** A line's only backup is another drink, stored for the picked plan in `fill_substitutes`
+(migration 039) by `python -m vending.alternates` ([`sourcing.md`](sourcing.md)). The bridge refuses an alternate of
+the same product (SKU) as the primary, even at another store (`alternate_same_as_primary`, #270), so the sourcing
+table's alternate row is never sent: the planner drops it and the preview warns `alternate_same_sku_dropped`.
 
 - The request's alternate names the substitute's `sku`, at its own primary sourcing row, with its own
   `change_product`. The bridge takes that (`docs/dex-bridge.md`).
@@ -86,7 +88,7 @@ python -m vending.fill --submit --hash HASH --accept-deviations --by NAME   # se
   wildcard's backup being another slot's drink, or another slot's backup being the wildcard's drink.
 - Refused too: a row with no checked price (`no_checked_price`) or one over a week old (`stale_price`).
 - The shopping list names the substitute drink, "only if" the line's drink is unavailable at its store.
-- A line with a same-drink alternate never uses one. Without a stored substitute, the request is as before.
+- A stored substitute replaces the table's alternate row. Without one, the line has no alternate.
 
 While the send runs, it holds the pick, the slot assignment, the sourcing table, the substitutes, our catalog copy,
 the ledger, `config` and the receipt sync's lock. A `plan_store pick`, a new slot assignment, a
@@ -164,12 +166,10 @@ It refuses, with every reason and nothing sent, when:
 - the plan was picked for another slot assignment than our slots (the server's assignment) now
   (`plan_assignment`);
 - a product has no sourcing row, store or checked price (`no_checked_price`, #202);
-- a product's alternate has no checked price (`no_checked_price`). The request sends the alternate
-  too, so the command refuses rather than drop it. Check its price or remove it
-  (`python -m vending.sourcing remove SKU --alternate --by NAME`);
-- a product's primary or alternate price was checked more than a week ago (`stale_price`). The agent's
-  planner only warns about an old price, but the fill sends both choices to the stocker, so each must be
-  checked again (`python -m vending.sourcing set SKU [--alternate] ... --by NAME`);
+- a product's primary price, or a substitute's, was checked more than a week ago (`stale_price`). The
+  agent's planner only warns about an old price, but the fill sends each choice to the stocker, so each must be
+  checked again (`python -m vending.sourcing set SKU ... --by NAME`). The table's alternate row is never sent
+  (#270), so its price refuses nothing;
 - the ledger has no opening, an opening dated after now, or the 11 Nov test opening (`test_opening`,
   #215). The test opening is told by its ledger entry (entry 1, dated 11 Nov in Eastern time, with its
   exact detail; `ledger.is_test_opening`, as in #222), or by any opening dated on or before 11 Nov. It

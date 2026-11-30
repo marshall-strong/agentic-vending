@@ -21,6 +21,7 @@ from vending.planner import (
     BACK_STOCK,
     PURCHASE,
     RESTOCK,
+    ALTERNATE_SAME_SKU_DROPPED,
     SPENDABLE_FLOOR_CENTS,
     SWITCH,
     CatalogProduct,
@@ -68,7 +69,8 @@ CATALOG = (
     CatalogProduct("OLD-SODA", active=False),
 )
 
-# The worked examples from "The pricing gate": floors 55c / 70c, 160c, 270c.
+# The worked examples from "The pricing gate": floors 55c / 70c, 160c, 270c. Mountain Dew's alternate is the same
+# drink at another store, as every sourcing-table alternate is; the planner never sends it (#270).
 TABLE = (
     Sourcing(MTDEW,
              PurchaseOption("BJs", 24, "12.00", expected_price_per_pack="10.00"),
@@ -110,6 +112,10 @@ def pickle_17(price="3.00", fill_to=6) -> DesiredSlot:
     return DesiredSlot("17", product=PICKLE, sale_price=price, fill_to=fill_to)
 
 
+# Slot 17 empty: a substitute (another drink) goes only into an empty slot.
+EMPTY_17 = {"17": SlotState("17", None, None, 0, None)}
+
+
 def codes(p) -> list[str]:
     return [r.code for r in p.refusals]
 
@@ -149,8 +155,8 @@ class SlotCases(unittest.TestCase):
         self.assertEqual(ln.purchase.units_short, 6)
         self.assertEqual((ln.purchase.primary.store, ln.purchase.primary.packs), ("BJs", 1))
         self.assertEqual(ln.purchase.primary.units_to_closet, 18)
-        self.assertEqual((ln.purchase.alternate.store, ln.purchase.alternate.packs), ("Amazon", 1))
-        self.assertEqual(ln.purchase.alternate.url, MTDEW_URL)
+        # The table's Amazon alternate is the same drink, which the bridge refuses (#270): dropped.
+        self.assertIsNone(ln.purchase.alternate)
 
     def test_fill_to_defaults_to_capacity(self):
         ln = line(plan(DesiredSlot("15", product=MTDEW, sale_price="2.50")), "15")
@@ -229,13 +235,19 @@ class Purchases(unittest.TestCase):
         config = Config(slots=TEST_SLOTS, capacity_overrides=counted(30), timezone=EDT)
         ln = line(plan(restock_15(fill_to=29), config=config), "15")    # 25 short
         self.assertEqual((ln.purchase.primary.packs, ln.purchase.primary.units_to_closet), (2, 23))
-        self.assertEqual((ln.purchase.alternate.packs, ln.purchase.alternate.units_to_closet), (3, 11))
+
+    def test_a_substitutes_packs_round_up_on_their_own(self):
+        config = Config(slots=TEST_SLOTS, capacity_overrides=counted(30), timezone=EDT)
+        sub = Sourcing(PICKLE, TABLE[2].primary, PurchaseOption("Walmart", 12, "7.50", sku=SPRITE))
+        ln = line(plan(pickle_17(fill_to=25), config=config, sourcing=[sub], slots=EMPTY_17), "17")   # 25 short
+        self.assertEqual((ln.purchase.primary.packs, ln.purchase.primary.units_to_closet), (3, 11))
+        self.assertEqual((ln.purchase.alternate.sku, ln.purchase.alternate.packs,
+                          ln.purchase.alternate.units_to_closet), (SPRITE, 3, 11))
 
     def test_exact_multiple_buys_no_extra_pack(self):
         config = Config(slots=TEST_SLOTS, capacity_overrides=counted(30), timezone=EDT)
         ln = line(plan(restock_15(fill_to=28), config=config), "15")    # 24 short
         self.assertEqual((ln.purchase.primary.packs, ln.purchase.primary.units_to_closet), (1, 0))
-        self.assertEqual(ln.purchase.alternate.packs, 2)
 
     def test_two_slots_buy_separately(self):
         # Until David confirms one line may load another line's purchase.
@@ -252,8 +264,8 @@ class Purchases(unittest.TestCase):
             CONFIG, TUESDAY)
         self.assertTrue(p.ok, p.refusals)
         first, fed = line(p, "15"), line(p, "16")
-        self.assertEqual((first.source, first.purchase.primary.packs, first.purchase.alternate.packs),
-                         (PURCHASE, 1, 1))
+        self.assertEqual((first.source, first.purchase.primary.packs, first.purchase.alternate),
+                         (PURCHASE, 1, None))
         self.assertEqual(first.purchase.feeds, (("16", 6),))
         self.assertEqual(first.purchase.primary.units_to_closet, 12)    # 24 bought, 6 + 6 loaded
         self.assertEqual((fed.source, fed.fed_by, fed.units_to_load, fed.purchase), (BACK_STOCK, "15", 6, None))
@@ -261,8 +273,7 @@ class Purchases(unittest.TestCase):
                                                 "change_product": True})
         self.assertEqual(p.cost.max_cents, 1200)                        # the dearer option, once
         # The fed slot sells units the purchase bought, so their cost sets its floor.
-        self.assertEqual([part.source.split(",")[0] for part in floor_of(p, "16").parts],
-                         ["primary BJs 24-pack", "alternate Amazon 12-pack"])
+        self.assertEqual([part.source.split(",")[0] for part in floor_of(p, "16").parts], ["primary BJs 24-pack"])
         body = p.request()
         self.assertIn("15=6", body["note"])
         self.assertIn("16=6", body["note"])
@@ -364,12 +375,13 @@ class Costs(unittest.TestCase):
         self.assertEqual(p.cost.max_cents, 1200)        # BJs $12.00 beats Amazon $7.50
         self.assertEqual(p.cost.balance_left_at_max_cents, 60000 - 1200)
 
-    def test_alternate_can_be_the_worst_case(self):
-        # 13 short: one 24-pack at $12.00, or two 12-packs at $7.50 = $15.00.
-        config = Config(slots=TEST_SLOTS, capacity_overrides=counted(30), timezone=EDT)
-        p = plan(restock_15(fill_to=17), config=config)
-        self.assertEqual(p.cost.max_cents, 1500)
-        self.assertEqual(p.cost.expected_cents, 1000)
+    def test_a_substitute_can_be_the_worst_case(self):
+        # 6 short: one Pickle Potion 12-pack at $29.99, or two Sprite 4-packs at $20.00 = $40.00.
+        sub = Sourcing(PICKLE, TABLE[2].primary, PurchaseOption("Walmart", 4, "20.00", sku=SPRITE))
+        p = plan(pickle_17(price="6.00"), sourcing=[sub], slots=EMPTY_17)    # Sprite at $5.00 a unit
+        self.assertTrue(p.ok, p.refusals)
+        self.assertEqual(p.cost.max_cents, 4000)
+        self.assertEqual(p.cost.expected_cents, 2799)
 
     def test_expected_price_is_borrowed_from_the_table(self):
         same = Sourcing(MTDEW, PurchaseOption("BJs", 24, "13.00"))
@@ -448,10 +460,16 @@ class Costs(unittest.TestCase):
 
 class PricingGate(unittest.TestCase):
     def test_floor_shows_its_arithmetic(self):
+        # Stock on hand at 50c and the BJs primary at 50c a unit; the same-drink Amazon alternate is never bought.
         f = floor_of(plan(restock_15()), "15")
-        self.assertEqual(f.floor_cents, 70)
+        self.assertEqual(f.floor_cents, 55)
         self.assertEqual([(part.unit_cost, part.floor_cents) for part in f.parts],
-                         [(Fraction(50), 55), (Fraction(50), 55), (Fraction(125, 2), 70)])
+                         [(Fraction(50), 55), (Fraction(50), 55)])
+        # A substitute the worker might buy is a cost the slot carries: Sprite at 62.5c a unit, floor 70c.
+        sub = Sourcing(PICKLE, PurchaseOption("BJs", 12, "6.00"), PurchaseOption("Walmart", 12, "7.50", sku=SPRITE))
+        f = floor_of(plan(pickle_17(), sourcing=[sub], slots=EMPTY_17), "17")
+        self.assertEqual([(part.unit_cost, part.floor_cents) for part in f.parts],
+                         [(Fraction(50), 55), (Fraction(125, 2), 70)])
 
     def test_closet_cost_counts_toward_the_floor(self):
         p = plan(restock_15(price="1.00"), closet=[ClosetStock(MTDEW, 9, 95)])   # 95c -> $1.05
@@ -460,9 +478,10 @@ class PricingGate(unittest.TestCase):
 
     def test_unchanged_price_is_rechecked_when_units_are_bought(self):
         # 60c clears the 55c floor of the stock on hand, but not the 70c
-        # floor of the Amazon alternate the worker might buy.
+        # floor of the Amazon 12-pack the worker will buy.
         slots = {"15": SlotState("15", MTDEW, 60, 4, 50)}
-        p = plan(restock_15(price="0.60"), slots=slots)
+        amazon = Sourcing(MTDEW, PurchaseOption("Amazon", 12, "7.50", url=MTDEW_URL))
+        p = plan(restock_15(price="0.60"), slots=slots, sourcing=[amazon])
         self.assertEqual(codes(p), ["below_floor"])
         self.assertIn("$0.70", p.refusals[0].message)
         self.assertEqual(p.refusals[0].slot, "15")
@@ -519,9 +538,9 @@ class Refusals(unittest.TestCase):
         self.assertTrue(any("Amazon cutoff" in w for w in p.warnings))
         self.assertTrue(plan(pickle_17(), now=WEDNESDAY_LATE).ok)
 
-    def test_in_store_alternate_counts_too(self):
-        given = Sourcing(PICKLE, TABLE[2].primary, PurchaseOption("BJs", 12, "29.99"))
-        p = plan(pickle_17(), now=FRIDAY_MIDNIGHT, sourcing=[given])
+    def test_an_in_store_substitute_counts_too(self):
+        given = Sourcing(PICKLE, TABLE[2].primary, PurchaseOption("BJs", 12, "29.99", sku=SPRITE))
+        p = plan(pickle_17(), now=FRIDAY_MIDNIGHT, sourcing=[given], slots=EMPTY_17)
         self.assertEqual(codes(p), ["past_cutoff"])
 
     def test_off_cycle_ignores_the_friday_cutoffs(self):
@@ -680,7 +699,7 @@ class Refusals(unittest.TestCase):
         self.assertEqual(codes(p), ["price_off_step", "price_off_step"])
 
     def test_below_floor(self):
-        self.assertEqual(codes(plan(restock_15(price="0.65"))), ["below_floor"])
+        self.assertEqual(codes(plan(restock_15(price="0.50"))), ["below_floor"])
 
     def test_zero_price_is_below_floor_even_with_no_known_cost(self):
         self.assertEqual(codes(plan(restock_15(price="0.00"))), ["below_floor"])
@@ -782,10 +801,13 @@ class Request(unittest.TestCase):
             "primary": {"sku": MTDEW, "store": "BJs", "packs": 1, "units_per_pack": 24,
                         "max_price_per_pack": "12.00", "sale_price": "2.50",
                         "change_product": False},
-            "alternate": {"sku": MTDEW, "store": "Amazon", "packs": 1, "units_per_pack": 12,
-                          "max_price_per_pack": "7.50", "sale_price": "2.50",
-                          "change_product": False, "url": MTDEW_URL},
         }]})
+
+    def test_a_same_drink_alternate_is_never_in_the_body(self):
+        """#270: the bridge refuses it (`alternate_same_as_primary`), even at another store."""
+        p = plan(restock_15())
+        self.assertNotIn("alternate", p.request()["lines"][0])
+        self.assertTrue(any(w.startswith(ALTERNATE_SAME_SKU_DROPPED) for w in p.warnings))
 
     def test_back_stock_line(self):
         p = plan(pickle_17(), closet=[ClosetStock(PICKLE, 6, 250)], off_cycle=True)
@@ -832,8 +854,8 @@ class Directive(unittest.TestCase):
         shopping = d.split("Shopping list", 1)[1]
         self.assertIn("BJs\n  MTDEW-20OZ: 1 x 24-pack, max $12.00 a pack, for slot 15 (18 to closet)",
                       shopping)
-        self.assertIn("only if BJs is unavailable or over its max", shopping)
-        self.assertIn(MTDEW_URL, shopping)
+        self.assertNotIn("only if", shopping)            # the same-drink Amazon alternate is never sent
+        self.assertNotIn(MTDEW_URL, shopping)
 
 
 def _row(directive: str, slot: str) -> list[str]:
@@ -1015,10 +1037,10 @@ class TestWildcard(unittest.TestCase):
         # Extras to the closet count: 60 more units is six 12-packs at $29.99.
         extras = replace(TABLE[2], extra_units_to_closet=60)
         self.assertEqual(codes(wild(pickle_17(price="7.50"), sourcing=(extras,))), ["wildcard"])
-        # So does a dear alternate.
+        # So does a dear substitute.
         alt = Sourcing(PICKLE, PurchaseOption("Amazon", 12, "29.99", url=PICKLE_URL),
-                       PurchaseOption("Walmart", 24, "90.00"))
-        self.assertEqual(codes(wild(pickle_17(price="7.50"), sourcing=(alt,))), ["wildcard"])
+                       PurchaseOption("Walmart", 24, "90.00", sku=SPRITE))
+        self.assertEqual(codes(wild(pickle_17(price="7.50"), sourcing=(alt,), slots=EMPTY_17)), ["wildcard"])
         # The same $85.00 purchase in a regular slot has no cap (only the ceiling).
         self.assertTrue(wild(pickle_17(price="6.50"), slot="18", sourcing=(dear,)).ok)
 

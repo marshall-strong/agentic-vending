@@ -110,8 +110,19 @@ class FakeBridge:
 
             def do_POST(self):
                 assert self.path == "/api/v1/purchase-requests" and self.headers["X-API-Key"] == "test-key"
-                fake.posts.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                posted = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                fake.posts.append(posted)
                 fake.received.set()
+                # The real bridge refuses an alternate that is the primary's product, even at another store (#270).
+                same = [{"index": i, "slot": ln.get("slot"), "choice": "alternate", "sku": ln["primary"].get("sku"),
+                         "error_type": "alternate_same_as_primary",
+                         "reason": "the alternate must be a different product from the primary"}
+                        for i, ln in enumerate(posted.get("lines") or [])
+                        if ln.get("alternate") and ln.get("primary")
+                        and ln["alternate"].get("sku") == ln["primary"].get("sku")]
+                if same and fake.raw is None and fake.answer[0] == 201:
+                    self._reply(422, {"error": "invalid lines", "error_type": "invalid_lines", "items": same})
+                    return
                 if fake.hold is not None:
                     fake.hold.wait(30)
                 if fake.drop:
@@ -576,7 +587,9 @@ def test_a_max_below_a_borrowed_expected_price_says_it_came_from_the_table(db, f
     assert "max_price_per_pack $13.00 is below the sourcing table's expected $13.49" in refusal.message
 
 
-def test_the_tables_alternate_reaches_the_request_and_an_old_one_is_named(db, fake):  # noqa: F811
+def test_the_tables_alternate_never_reaches_the_request_and_an_old_one_is_not_named(db, fake):  # noqa: F811
+    """#270: the table's alternate is the same drink at another store, which the bridge refuses as an alternate.
+    The plan drops it and says so; it buys nothing from it, so its age isn't named either."""
     from vending import sourcing
     ready(db, capacity=15)
     stocked(db)
@@ -587,11 +600,9 @@ def test_the_tables_alternate_reaches_the_request_and_an_old_one_is_named(db, fa
     reply = preview_desired_state(db, desired(restock_15(fill_to=15)), fake.client(), NOW)
     assert reply.ok
     api = reply.lines[0].api
-    assert (api["primary"]["store"], api["alternate"]["store"]) == ("Costco", "Walmart")
-    assert api["alternate"]["max_price_per_pack"] == "14.00"
-    [stale] = [w for w in reply.warnings if "sourcing table" in w]
-    assert "the sourcing table's alternate price, Walmart 12 a pack at $11.99 (max $14.00), was checked" in stale
-    assert "10 days ago" in stale
+    assert api["primary"]["store"] == "Costco" and "alternate" not in api
+    assert not any("sourcing table" in w for w in reply.warnings)
+    assert any(w.startswith("alternate_same_sku_dropped: slot 15") for w in reply.warnings)
 
 
 def test_an_old_row_for_a_product_the_plan_doesnt_buy_says_nothing(db, fake):  # noqa: F811

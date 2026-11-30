@@ -75,16 +75,15 @@ def test_the_shopping_list_names_the_substitute_drink():
     assert walmart.lstrip().startswith(COKE) and f"only if {PICKLE} from Amazon is unavailable" in walmart
 
 
-def test_without_a_sku_the_alternate_is_the_lines_own_drink():
+def test_without_a_sku_the_alternate_is_the_lines_own_drink_and_is_never_sent():
+    """#270: the bridge refuses an alternate of the primary's own SKU, even at another store."""
     same = PurchaseOption("Walmart", 12, "29.99", expected_price_per_pack="27.00")
     p = plan_restock(current(table=with_alternate(PICKLE, same)), desired(pickle_17()), CONFIG, TUESDAY)
-    body = line(p, "17").to_api()
-    assert body["alternate"]["sku"] == PICKLE and body["alternate"]["change_product"] is True
+    assert p.ok and "alternate" not in line(p, "17").to_api()
 
 
 @pytest.mark.parametrize("case, sku, code_text", [
     ("inactive", "OLD-SODA", "not active in the catalog"),
-    ("itself", PICKLE, "is the line's own drink"),
 ])
 def test_a_substitute_the_bridge_would_refuse_is_refused(case, sku, code_text):
     p = plan_restock(current(table=with_alternate(PICKLE, replace(SUB, sku=sku)), slots=EMPTY_17),
@@ -214,15 +213,6 @@ def test_the_backup_step_gives_a_line_with_no_other_store_a_substitute(db, fake,
     assert p.ok and p.deviations == () and lone_line(p)["alternate"]["sku"] == "PICKLE"
 
 
-def test_a_same_drink_backup_wins_over_a_substitute(db, fake, schema_url, capsys):  # noqa: F811
-    seed(db, fake)
-    lookup(db, "COKE20", "Walmart", 12, 1150)
-    assert alternates.main(["--write", "--by", "Test Runner"], bridge=fake.client,
-                           connect=lambda: open_in(*schema_url), now=NOW) == 0
-    assert db.execute("select count(*) from fill_substitutes").fetchone() == (0,)
-    assert sourcing.options_for(db, ["COKE20"])[-1].store == "Walmart"
-
-
 def test_a_stored_substitute_that_no_longer_fits_is_removed(db, fake, schema_url, capsys):  # noqa: F811
     """Sol, #257: a stored substitute repriced over its max refused the whole fill, and a rerun left it. Now it is
     removed when nothing else fits."""
@@ -240,11 +230,12 @@ def test_a_stored_substitute_that_no_longer_fits_is_removed(db, fake, schema_url
     assert preview(schema_url, fake).ok
 
 
-def test_a_same_drink_backup_replaces_a_stored_substitute(db, fake, schema_url):  # noqa: F811
+def test_a_fresh_price_at_another_store_never_replaces_a_stored_substitute(db, fake, schema_url):  # noqa: F811
+    """#270: the same drink at another store is no backup; the bridge refuses it."""
     plan_id = seed(db, fake)
     substitute(db, plan_id, "COKE20", "PICKLE", 1000)
     lookup(db, "COKE20", "Walmart", 12, 1150)
     assert alternates.main(["--write", "--by", "Test Runner"], bridge=fake.client,
                            connect=lambda: open_in(*schema_url), now=NOW) == 0
-    assert db.execute("select count(*) from fill_substitutes").fetchone() == (0,)
-    assert sourcing.options_for(db, ["COKE20"])[-1].store == "Walmart"
+    assert db.execute("select sku, substitute_sku from fill_substitutes").fetchall() == [("COKE20", "PICKLE")]
+    assert [o.rank for o in sourcing.options_for(db, ["COKE20"])] == ["primary"]

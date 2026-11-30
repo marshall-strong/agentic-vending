@@ -121,7 +121,8 @@ def build(detail: Path, season_id: str, name: str | None = None, strategy: str |
 
 
 BACKUP_COUNTS = (
-    ("same_drink", "substitute", r"^Backups after: (\d+) the same drink at another store, (\d+) a substitute drink\.$"),
+    # Only substitutes since #270: the bridge refuses the same drink at another store as an alternate.
+    ("substitute", r"^Backups after: (\d+) a substitute drink\."),
     ("lines", "with_backup_before", "with_backup_after",
      r"^Lines with a backup: (\d+) of (\d+) now, (\d+) of \d+ after"),
     ("most_we_pay_before", "most_we_pay_after", r"^Fill most-we-pay: \$([\d,.]+) now, \$([\d,.]+) after;"),

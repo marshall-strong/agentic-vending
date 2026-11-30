@@ -299,6 +299,9 @@ agent starts a run knowing how fresh each number is. It does not replace `get_ac
     sourcing table says (`docs/sourcing.md`), with a warning when that price is over 7 days old.
     An option given without `expected_price_per_pack` borrows the table's expected price for the
     same store and pack, for cost and for the max check, with the same warning when it is old.
+    An `alternate` is the same product, which the bridge refuses even at another store
+    (`alternate_same_as_primary`, #270), so it is never sent: the plan drops it, and the table's
+    alternate row too, and warns `alternate_same_sku_dropped`. It refuses nothing.
 - **Outputs**: `success` (whether the plan could be submitted as it stands); `plan_hash` (only for
   a plan with no refusals); `lines`, one per slot that changes, with the exact request body in
   `api`; `directive`, the instructions the worker will read; `cost` (`expected`, `max`,

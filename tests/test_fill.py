@@ -330,27 +330,21 @@ def picked_id(conn) -> int:
     return conn.execute("select id from first_fill_plans where picked").fetchone()[0]
 
 
-def test_an_unchecked_alternate_is_refused_with_nothing_sent(db, fake, schema_url, capsys):  # noqa: F811
-    """Finding 3: a checked Costco primary with an unchecked Walmart alternate posted both."""
+def test_a_same_drink_alternate_is_never_sent_however_it_is_priced(db, fake, schema_url, capsys):  # noqa: F811
+    """#270: the bridge refuses an alternate of the primary's own SKU, even at another store, so the planner drops
+    it. Unchecked (finding 3), dearer than the pick (round 2, finding 4) or another pack (round 3, major 3), it
+    refuses nothing and the preview says it was dropped."""
     seed(db, fake)
-    sourcing.set_option(db, option("COKE20", "alternate", store="Walmart", expected_cents=None, max_cents=1500), NOW)
-    out, plan_hash = previewed(schema_url, fake, capsys)
-    assert plan_hash is None and "Plan hash: none" in out
-    assert "- no_checked_price: COKE20's alternate (Walmart) has no checked price" in out
-    assert run(schema_url, fake, "--submit", "--hash", "0" * 64, "--by", "Test Submitter") == 1
-    capsys.readouterr()
-    assert codes(db) == ["no_checked_price"] and fake.posts == []
-    # Checked, it goes in the request. At $15.00 a pack it raises the worst case above the pick's, so the
-    # preview lists that and the send needs --accept-deviations (round 2, finding 4).
-    sourcing.set_option(db, option("COKE20", "alternate", store="Walmart", expected_cents=1400, max_cents=1500), NOW)
-    out, plan_hash = previewed(schema_url, fake, capsys)
-    assert "- COKE20 (alternate, Walmart): the pick buys 6 x 12 (72 units, at most $78.00); the alternate buys " \
-           "6 x 12 (72 units, at most $90.00)" in out
-    assert "- COKE20: " not in out   # the primary buys what the pick buys
-    assert run(schema_url, fake, "--submit", "--hash", plan_hash, "--by", "Test Submitter",
-               "--accept-deviations") == 0
+    for row in (dict(store="Walmart", expected_cents=None, max_cents=1500),
+                dict(store="Walmart", expected_cents=1400, max_cents=1500),
+                dict(store="Walmart", units_per_pack=16, expected_cents=1400, max_cents=1500)):
+        sourcing.set_option(db, option("COKE20", "alternate", **row), NOW)
+        out, plan_hash = previewed(schema_url, fake, capsys)
+        assert plan_hash and "no_checked_price" not in out and "(alternate, " not in out
+        assert "alternate_same_sku_dropped: slot " in out
+    assert run(schema_url, fake, "--submit", "--hash", plan_hash, "--by", "Test Submitter") == 0
     [posted] = fake.posts
-    assert posted["lines"][0]["alternate"]["store"] == "Walmart"
+    assert all("alternate" not in ln for ln in posted["lines"])
 
 
 def test_a_repick_waits_for_the_send_and_can_not_slip_in_before_it(db, fake, schema_url, capsys):  # noqa: F811
@@ -846,29 +840,6 @@ def test_is_test_opening_matches_the_entry_and_nothing_else():
     assert not ledger.is_test_opening(entry(at=OPENED))
 
 
-ALT16 = dict(store="Walmart", units_per_pack=16, expected_cents=1400, max_cents=1500)
-
-
-def test_an_alternate_with_other_packs_than_the_pick_needs_approval(db, fake, schema_url, capsys):  # noqa: F811
-    """Round 3, major 3: only the primary's packs were compared. A Walmart 16-pack alternate buys 5 x 16 (80
-    units) where the pick buys 6 x 12 (72); its $75.00 worst case is under the pick's $78.00, so nothing said so
-    and it posted. Every choice the stocker may use is compared now."""
-    seed(db, fake)
-    sourcing.set_option(db, option("COKE20", "alternate", **ALT16), NOW)
-    out, plan_hash = previewed(schema_url, fake, capsys)
-    assert plan_hash
-    argv = ["--submit", "--hash", plan_hash, "--by", "Test Submitter"]
-    rc = run(schema_url, fake, *argv)
-    capsys.readouterr()
-    assert (rc, len(fake.posts)) == (1, 0)
-    assert codes(db) == ["pick_deviation"]
-    assert ("- COKE20 (alternate, Walmart): the pick buys 6 x 12 (72 units, at most $78.00); the alternate buys "
-            "5 x 16 (80 units, at most $75.00)") in out
-    assert run(schema_url, fake, *argv, "--accept-deviations") == 0
-    [posted] = fake.posts
-    assert posted["lines"][0]["alternate"]["units_per_pack"] == 16
-
-
 def test_migration_025_gives_up_fast_rather_than_queue_behind_a_submit(schema_url):  # noqa: F811
     """Round 3, major 4: 025's ALTER waited behind a submit's open read of purchase_submissions, and the submit's
     insert of its attempt then queued behind the ALTER: neither could finish. 025 now gives up after its short
@@ -1002,7 +973,8 @@ def test_a_poll_backfilled_after_the_final_check_does_not_move_the_gate(db, fake
 
 def test_quotes_older_than_a_week_are_refused(db, fake, schema_url, capsys):  # noqa: F811
     """Round 4, major 3: a quote over a week old was only a warning, so the fill posted on 9-day-old primary and
-    alternate prices. Each choice the stocker may use must have been checked within the week."""
+    alternate prices. Each choice the stocker may use must have been checked within the week. The same-drink
+    alternate is never sent (#270), so only the primary counts."""
     from datetime import timedelta
 
     seed(db, fake)
@@ -1010,7 +982,7 @@ def test_quotes_older_than_a_week_are_refused(db, fake, schema_url, capsys):  # 
     sourcing.set_option(db, option("COKE20", checked_at=old), NOW)
     sourcing.set_option(db, option("COKE20", "alternate", store="Walmart", checked_at=old), NOW)
     out, plan_hash = previewed(schema_url, fake, capsys)
-    assert plan_hash is None and out.count("stale_price: ") == 2
+    assert plan_hash is None and out.count("stale_price: ") == 1
     rc = run(schema_url, fake, "--submit", "--hash", plan_hash or "0" * 64, "--by", "Test Submitter")
     capsys.readouterr()
     assert (rc, len(fake.posts)) == (1, 0)

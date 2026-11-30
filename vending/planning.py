@@ -332,40 +332,33 @@ def _stale_table_prices(rows: tuple[sourcing.Option, ...], result: planner.Plan,
     """A warning for each sourcing-table price over a week old that this plan uses.
 
     The plan uses a row in two ways:
-    - a product the agent gave no sourcing for is bought as the table says: its primary, and its
-      alternate when the line has one;
-    - for the agent's own option with no expected price, the planner borrows the expected price of
-      the first table row for that product with the same store and pack, primary first
-      (`planner._Sources._borrow_expected`), and uses it for the plan's cost.
+    - a product the agent gave no sourcing for is bought from the table's primary. Never from its alternate: that is
+      the same drink at another store, which the bridge refuses as an alternate, so the planner drops it (#270);
+    - for the agent's own primary with no expected price, the planner borrows the expected price of the first table
+      row for that product with the same store and pack, primary first (`planner._Sources._borrow_expected`), and
+      uses it for the plan's cost.
     Rows the plan doesn't use say nothing.
     """
     given = {s.product: s for s in desired.sourcing}
     by_key = {(o.sku, o.rank): o for o in rows}
-    bought: dict[str, set[str]] = {}
-    for line in result.lines:
-        if line.purchase is not None:
-            bought.setdefault(line.product, {"primary"})
-            if line.purchase.alternate is not None:
-                bought[line.product].add("alternate")
+    bought = sorted({line.product for line in result.lines if line.purchase is not None})
     warnings = []
-    for product, ranks in sorted(bought.items()):
+    for product in bought:
         if product not in given:
-            for rank in ("primary", "alternate"):
-                o = by_key.get((product, rank))
-                if rank in ranks and o is not None and o.is_stale(now):
-                    warnings.append(_stale_warning(o, now, f"the sourcing table's {rank} price"))
+            o = by_key.get((product, "primary"))
+            if o is not None and o.is_stale(now):
+                warnings.append(_stale_warning(o, now, "the sourcing table's primary price"))
             continue
-        entry = given[product]
-        for rank, mine in (("primary", entry.primary), ("alternate", entry.alternate)):
-            if rank not in ranks or mine is None or mine.expected_price_per_pack is not None:
-                continue
-            lent = next((o for o in (by_key.get((product, "primary")), by_key.get((product, "alternate")))
-                         if o is not None and o.store == mine.store and o.units_per_pack == mine.units_per_pack
-                         and o.expected_cents is not None), None)
-            if lent is not None and lent.is_stale(now):
-                warnings.append(_stale_warning(
-                    lent, now, f"your {rank} option gave no expected price, so the plan's cost uses the "
-                    f"sourcing table's {lent.rank} price"))
+        mine = given[product].primary
+        if mine.expected_price_per_pack is not None:
+            continue
+        lent = next((o for o in (by_key.get((product, "primary")), by_key.get((product, "alternate")))
+                     if o is not None and o.store == mine.store and o.units_per_pack == mine.units_per_pack
+                     and o.expected_cents is not None), None)
+        if lent is not None and lent.is_stale(now):
+            warnings.append(_stale_warning(
+                lent, now, f"your primary option gave no expected price, so the plan's cost uses the "
+                f"sourcing table's {lent.rank} price"))
     return warnings
 
 
