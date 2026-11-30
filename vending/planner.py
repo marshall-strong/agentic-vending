@@ -1343,7 +1343,8 @@ def _size(option: _Option, short: int, extra: int) -> PlannedPurchase:
 
 def _judge_backup(raw: PurchaseOption, s: _Slot, fed: tuple, short: int, extra: int, sources: _Sources,
                   active: set[str], capacities: dict[str, int | None], slots: list[_Slot], config: Config,
-                  now: datetime, off_cycle: bool) -> tuple[_Option | None, PlannedPurchase | None, str | None, str | None]:
+                  now: datetime, off_cycle: bool,
+                  ) -> tuple[_Option | None, PlannedPurchase | None, str | None, str | None]:
     """Whether a line's alternate can be sent: (option, sized purchase, None, None), or (None, None, code, why).
 
     Never a refusal: a backup that can't be used is dropped and the line goes without it. The same product as the
