@@ -32,7 +32,7 @@ agent can fix the whole plan in one turn instead of one problem per call.
 Prices and floors come from `vending.pricing`, the one place the price rule
 lives. Money is integer cents (or an exact Fraction of a cent), never floats.
 
-Standard library only.
+Standard library only, but for the bridge's link rule (`vending.purchase_schema`, pydantic's `HttpUrl`).
 """
 
 from __future__ import annotations
@@ -669,7 +669,6 @@ def plan_restock(current: CurrentState, desired: DesiredState, config: Config,
     #    once, on its first slot's line, for all its slots ("Pooled purchases").
     feeds = _pool(slots, sources) if desired.pool else {}
     extras_placed: set[str] = set()
-    backers: dict[str, int] = {}        # how many lines each backup drink already stands behind
     for s in slots:
         if s.shortfall == 0:
             continue
@@ -695,8 +694,7 @@ def plan_restock(current: CurrentState, desired: DesiredState, config: Config,
         backup, alternate = None, None
         if raw is not None:
             backup, alternate, code, why = _judge_backup(
-                raw, s, fed, short, extra, sources, active, capacities, slots, config, now, desired.off_cycle,
-                backers)
+                raw, s, fed, short, extra, sources, active, capacities, slots, config, now, desired.off_cycle)
             if code is not None:
                 warnings.append(_dropped(s, raw, code, why))
         s.purchase = Purchase(s.shortfall, primary, alternate, tuple((f.slot, f.from_back_stock) for f in fed))
@@ -710,7 +708,6 @@ def plan_restock(current: CurrentState, desired: DesiredState, config: Config,
                 s.purchase = replace(s.purchase, alternate=None)
             else:
                 s.backup, s.backup_raw = backup, raw
-                backers[backup.sku] = backers.get(backup.sku, 0) + 1
         # The backup's cost is counted once it is kept (`_settle_backups`).
         option = source.primary
         part = FloorPart(
@@ -1179,10 +1176,17 @@ class _Sources:
         before = len(problems)
         if o.store not in self._config.stores:
             problems.append(f"{label} store {o.store!r} is not one of {', '.join(sorted(self._config.stores))}")
+        url = o.url
+        if url:
+            # Sent as the bridge's `HttpUrl` normalises it (a space as %20), so the preview's body and hash are the
+            # submit's; a link it rejects is refused here, at the preview (third review of #273).
+            url, why = purchase_schema.bridge_url(url)
+            if why is not None:
+                problems.append(f"{label} url isn't a link the bridge takes ({why})")
         if o.store == AMAZON:
             if not o.url:
                 problems.append(f"{label} is from Amazon but has no url")
-            elif not _is_amazon_url(o.url):
+            elif url is not None and not _is_amazon_url(url):
                 problems.append(f"{label} url {o.url!r} is not an Amazon link")
         if isinstance(o.units_per_pack, bool) or not isinstance(o.units_per_pack, int) \
                 or not 1 <= o.units_per_pack <= MAX_UNITS_PER_PACK:
@@ -1201,7 +1205,7 @@ class _Sources:
             problems.append(f"{label} pack_description must be 1-{MAX_PACK_DESCRIPTION} characters")
         if len(problems) > before:
             return None
-        return _Option(o.store, o.url, o.units_per_pack, max_cents, expected, o.pack_description, sku=o.sku)
+        return _Option(o.store, url or None, o.units_per_pack, max_cents, expected, o.pack_description, sku=o.sku)
 
     @staticmethod
     def _cents(value: Price, what: str, problems: list[str]) -> int:
@@ -1339,8 +1343,7 @@ def _size(option: _Option, short: int, extra: int) -> PlannedPurchase:
 
 def _judge_backup(raw: PurchaseOption, s: _Slot, fed: tuple, short: int, extra: int, sources: _Sources,
                   active: set[str], capacities: dict[str, int | None], slots: list[_Slot], config: Config,
-                  now: datetime, off_cycle: bool, backers: dict[str, int],
-                  ) -> tuple[_Option | None, PlannedPurchase | None, str | None, str | None]:
+                  now: datetime, off_cycle: bool) -> tuple[_Option | None, PlannedPurchase | None, str | None, str | None]:
     """Whether a line's alternate can be sent: (option, sized purchase, None, None), or (None, None, code, why).
 
     Never a refusal: a backup that can't be used is dropped and the line goes without it. The same product as the
@@ -1358,9 +1361,6 @@ def _judge_backup(raw: PurchaseOption, s: _Slot, fed: tuple, short: int, extra: 
         return None, None, ALTERNATE_DROPPED, why
     if why := _substitute_problem(s, sku, fed, active, capacities, slots, config):
         return None, None, ALTERNATE_DROPPED, why
-    if backers.get(sku, 0) >= SUBSTITUTE_SHARE_MAX:
-        return None, None, ALTERNATE_DROPPED, (f"already backs {backers[sku]} other lines, the most one drink may "
-                                               f"({SUBSTITUTE_SHARE_MAX})")
     planned = _size(option, short, extra)
     if planned.packs > MAX_PACKS:
         return None, None, ALTERNATE_DROPPED, (f"needs {planned.packs} packs, and a line takes at most {MAX_PACKS}")
@@ -1390,20 +1390,17 @@ def _dropped(s: _Slot, raw: PurchaseOption, code: str, why: str) -> str:
 def _settle_backups(slots: list[_Slot], config: Config, off_cycle: bool, balance: int, warnings: list[str]) -> None:
     """Keep the backups judged in step 5 only while the plan can still afford them, then count their costs.
 
-    - The wildcard's drink must be in no other slot (`_substitute_problem`): another slot's backup that is the
-      wildcard's backup is dropped too.
     - The primaries alone decide whether the order fits: the balance, the spendable floor and any cap on the
-      purchases (`Config.max_purchases_cents`). Then the backups are kept, in slot order, while the worst case
-      (each line at its dearer choice) still fits all of them. The rest are dropped: an optional backup never
-      turns an order the primaries can afford into a refusal (#270 review). If the primaries alone don't fit, every
-      backup goes, so the refusal is about the primaries.
+      purchases (`Config.max_purchases_cents`). If they don't, every backup goes, so the refusal is about them.
+    - Otherwise each backup is tried once, the wildcard's first, then in slot order, and kept only if, with the
+      ones kept before it, its drink backs at most `SUBSTITUTE_SHARE_MAX` lines, it isn't the wildcard's kept backup
+      in another slot (the wildcard's drink must be in no other slot, `_substitute_problem`), and the worst case
+      (each line at its dearer choice) still fits. So a backup that can't be kept takes no share and no wildcard
+      place from one that can (third review). The rest are dropped: an optional backup never turns an order the
+      primaries can afford into a refusal (#270 review).
     - Each kept backup's cost per unit is a cost its slot (and a pooled line's slots) carries, for the floor."""
-    w = next((s for s in slots if s.slot == config.wildcard_slot and s.backup is not None), None)
-    if w is not None:
-        for s in slots:
-            if s is not w and s.backup is not None and s.backup.sku == w.backup.sku:
-                _drop_backup(s, f"is the wildcard's backup (slot {w.slot}), which must be in no other slot", warnings)
-    kept = [s for s in slots if s.backup is not None]
+    candidates = sorted((s for s in slots if s.backup is not None),
+                        key=lambda s: (s.slot != config.wildcard_slot, slots.index(s)))
 
     def fits() -> bool:
         cost = _cost_plan(slots, off_cycle, config, balance)
@@ -1412,21 +1409,31 @@ def _settle_backups(slots: list[_Slot], config: Config, off_cycle: bool, balance
                 and (cost.max_cents == 0 or cost.balance_left_at_max_cents >= config.spendable_floor_cents)
                 and (config.max_purchases_cents is None or purchases <= config.max_purchases_cents))
 
-    if kept and not fits():
-        held = {s.slot: s.purchase.alternate for s in kept}
-        for s in kept:
+    held = {s.slot: s.purchase.alternate for s in candidates}
+    for s in candidates:
+        s.purchase = replace(s.purchase, alternate=None)
+    room = fits()
+    backs: dict[str, int] = {}          # lines each backup drink stands behind, among the kept
+    wild: str | None = None             # the wildcard's kept backup drink
+    for s in candidates:
+        sku = s.backup.sku
+        if not room:
+            why = "is dropped with every backup: the order is over what it may spend without them"
+        elif backs.get(sku, 0) >= SUBSTITUTE_SHARE_MAX:
+            why = f"already backs {backs[sku]} other lines, the most one drink may ({SUBSTITUTE_SHARE_MAX})"
+        elif wild == sku:
+            why = f"is the wildcard's backup (slot {config.wildcard_slot}), which must be in no other slot"
+        else:
+            s.purchase = replace(s.purchase, alternate=held[s.slot])
+            if fits():
+                backs[sku] = backs.get(sku, 0) + 1
+                if s.slot == config.wildcard_slot:
+                    wild = sku
+                continue
             s.purchase = replace(s.purchase, alternate=None)
-        room = fits()
-        for s in kept:
-            if room:
-                s.purchase = replace(s.purchase, alternate=held[s.slot])
-                if fits():
-                    continue
-                s.purchase = replace(s.purchase, alternate=None)
             why = ("would put the order's worst case over what it may spend (the balance, the spendable floor or "
-                   "the cap)" if room else "is dropped with every backup: the order is over what it may spend "
-                   "without them")
-            _drop_backup(s, why, warnings)
+                   "the cap)")
+        _drop_backup(s, why, warnings)
     for s in slots:
         if s.backup is None:
             continue

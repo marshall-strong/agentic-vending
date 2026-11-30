@@ -186,8 +186,13 @@ to 500 characters) and `lines`, one per slot.
   encodes `PurchaseRequestCreate` from `bridge-openapi-2026-11-20.json` (lengths: SKU 64, URL
   2,083, pack description 100, slot 8, note 500; the store names; packs 1-20, units per pack
   1-60, back-stock units 1-200, at most 40 lines; the money ranges; no extra fields). A test
-  checks the rules against the file. The planner drops a backup whose choice wouldn't fit
-  (`alternate_dropped`). The submit, before the attempt is saved, and the client, before any
+  checks the rules against the file. A link is the bridge's own rule, pydantic's `HttpUrl`
+  (the bridge is FastAPI): never stricter than the bridge. The planner sends each link as
+  `HttpUrl` normalises it (a space as `%20`, a unicode host as punycode), so the preview's hash
+  and the submit carry the same link, and refuses a primary (at the preview) or drops a backup
+  only for a link `HttpUrl` rejects: no host, not http(s), a bad port, or over 2,083 characters
+  as sent. `python -m vending.purchase_schema sourcing` checks every sourcing row this way, read
+  only. The planner drops a backup whose choice wouldn't fit (`alternate_dropped`). The submit, before the attempt is saved, and the client, before any
   byte is written, refuse a body that wouldn't fit (`purchase_body_invalid`) or that has a
   same-SKU alternate (`same_sku_alternate`), checked as the JSON that would be sent.
 - **`change_product` must be `true` exactly when the choice isn't what the slot holds now.**

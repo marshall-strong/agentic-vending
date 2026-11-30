@@ -39,6 +39,17 @@ The command refuses anything the purchase API would refuse (an unknown store, an
 without an Amazon link, a pack outside 1-60, a max under the price or over $200) and any SKU
 that isn't in our copy of the catalog.
 
+## Checking the links against the bridge
+
+```
+python -m vending.purchase_schema sourcing    # read only: every row as the bridge would read it
+```
+
+Each row is checked as the choice a request would carry, with the bridge's own link rule (pydantic's `HttpUrl`).
+It lists a row whose link the bridge would refuse (`REFUSED`; a primary like it is refused at the preview, a backup
+dropped), and one it would take only normalised (`SENT AS`, with the link the planner sends). Exit 1 if any is
+refused.
+
 ## Seeing and removing
 
 ```

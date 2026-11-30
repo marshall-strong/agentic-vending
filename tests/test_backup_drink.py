@@ -83,7 +83,7 @@ def test_a_backup_off_the_bridges_schema_is_dropped():
     long_url = replace(SPRITE_BACKUP, url="https://www.walmart.com/ip/" + "a" * 2100)
     p = plan_restock(current(slots=EMPTY_17), desired(with_backup(pickle_17(), long_url)), CONFIG, TUESDAY)
     assert codes(p) == [] and line(p, "17").purchase.alternate is None
-    assert warned(p, "17", "doesn't fit the bridge's schema") and warned(p, "17", "url")
+    assert warned(p, "17", "url isn't a link the bridge takes") and warned(p, "17", "2083")
     long_sku = "X" * 65
     state = replace(current(slots=EMPTY_17), catalog=(*CATALOG, CatalogProduct(long_sku)))
     config = replace(CONFIG, capacity_overrides={**CONFIG.capacity_overrides, long_sku: 10})
@@ -233,7 +233,8 @@ def test_a_sourcing_row_whose_link_the_bridge_would_refuse_is_dropped_and_the_or
     assert reply["success"], reply
     [posted] = fake.posts
     assert posted["lines"] == [ln["api"] for ln in previewed["lines"]] and "alternate" not in posted["lines"][0]
-    assert any(w.startswith("alternate_dropped: slot 15:") and "schema" in w for w in reply["warnings"])
+    assert any(w.startswith("alternate_dropped: slot 15:") and "isn't a link the bridge takes" in w
+               for w in reply["warnings"])
 
 
 def test_a_backup_with_an_old_or_missing_price_is_dropped(db, fake):  # noqa: F811

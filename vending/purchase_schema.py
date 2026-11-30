@@ -10,15 +10,25 @@ image; `tests/test_purchase_schema.py` checks them against the file.
 On top of the schema, the bridge's own line check `alternate_same_as_primary`: a line's alternate must be another
 product (SKU) than its primary (`same_sku_alternates`).
 
-Standard library only.
+**Links.** The schema's `url` (`format: uri`, at most 2,083 characters) is pydantic's `HttpUrl`: the bridge is
+FastAPI. This check must never be stricter than the bridge, so it uses the same parser (pydantic is already in the
+image: `mcp`, `anthropic` and the tool schemas use it). `bridge_url` gives the link as `HttpUrl` normalises it (a
+space becomes `%20`, a unicode host punycode, a bare host gets its `/`). The planner sends that normalised form, so
+the preview, its hash and the submit carry the same link, and refuses (a primary) or drops (a backup) only a link
+`HttpUrl` rejects: no host, a scheme other than http(s), a bad port, or over 2,083 characters as sent.
+
+Check the live sourcing table's rows, read only:
+
+    python -m vending.purchase_schema sourcing
 """
 
 from __future__ import annotations
 
 import json
-import re
+import sys
 from decimal import Decimal, InvalidOperation
-from urllib.parse import urlsplit
+
+from pydantic import HttpUrl, TypeAdapter, ValidationError
 
 STORES = ("Walmart", "Costco", "Amazon", "BJs")
 MAX_LINES = 40
@@ -46,7 +56,18 @@ LOAD_REQUIRED = {"sku", "units", "sale_price"}
 SAME_SKU_ALTERNATE = "same_sku_alternate"
 INVALID_BODY = "purchase_body_invalid"
 
-_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*\Z")
+_HTTP_URL = TypeAdapter(HttpUrl)
+
+
+def bridge_url(url: str) -> tuple[str | None, str | None]:
+    """(the link as the bridge's `HttpUrl` normalises it, None), or (None, why it rejects it). The normalised form
+    must pass again, length included: it is what is sent."""
+    try:
+        normal = str(_HTTP_URL.validate_python(url))
+        _HTTP_URL.validate_python(normal)
+    except ValidationError as error:
+        return None, error.errors()[0]["msg"]
+    return normal, None
 
 
 def as_json(body: object) -> tuple[object, str | None]:
@@ -126,8 +147,10 @@ def choice_problems(choice: object) -> list[str]:
     if "max_price_per_pack" in choice and not _money(choice["max_price_per_pack"], MAX_PRICE_PER_PACK):
         found.append(f"max_price_per_pack isn't an amount above 0 and at most {MAX_PRICE_PER_PACK}")
     url = choice.get("url")
-    if url is not None and not (_text(url, 1, MAX_URL) and _uri(url)):
-        found.append(f"url isn't an absolute link of at most {MAX_URL} characters")
+    if url is not None:
+        why = "it isn't text" if not isinstance(url, str) else bridge_url(url)[1]
+        if why is not None:
+            found.append(f"url isn't a link the bridge takes ({why})")
     if "sale_price" in choice and not _money(choice["sale_price"], MAX_SALE_PRICE):
         found.append(f"sale_price isn't an amount above 0 and at most {MAX_SALE_PRICE}")
     if "change_product" in choice and not isinstance(choice["change_product"], bool):
@@ -178,7 +201,11 @@ def _text(value: object, least: int, most: int) -> bool:
 
 
 def _integer(value: object, least: int, most: int) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and least <= value <= most
+    """A whole number in range. JSON Schema counts a whole-valued number (`1.0`) as an integer; a fraction or a
+    boolean is not one."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return (isinstance(value, int) or value.is_integer()) and least <= value <= most
 
 
 def _money(value: object, most: Decimal) -> bool:
@@ -192,14 +219,51 @@ def _money(value: object, most: Decimal) -> bool:
     return amount.is_finite() and Decimal(0) < amount <= most
 
 
-def _uri(value: str) -> bool:
-    """An absolute URI (`format: uri`): a scheme, and for http(s) a host; no spaces or control characters."""
-    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value):
-        return False
-    try:
-        parts = urlsplit(value)
-    except ValueError:
-        return False
-    if not _SCHEME.match(parts.scheme or ""):
-        return False
-    return bool(parts.netloc) if parts.scheme.lower() in ("http", "https") else True
+def check_sourcing(rows) -> tuple[list[str], int, int]:
+    """Each sourcing row as a choice the request would carry (one pack, a placeholder sale price), checked as
+    `choice_problems` checks one: (a line per row that is refused or sent normalised, refused, normalised)."""
+    said, refused, normalised = [], 0, 0
+    for o in rows:
+        choice = {"sku": o.sku, "store": o.store, "packs": 1, "units_per_pack": o.units_per_pack,
+                  "max_price_per_pack": f"{o.max_cents / 100:.2f}", "sale_price": "1.00", "change_product": False}
+        if o.url is not None:
+            choice["url"] = o.url
+        if o.pack_description is not None:
+            choice["pack_description"] = o.pack_description
+        name = f"{o.sku} {o.rank} {o.store} {o.units_per_pack}-pack"
+        if found := choice_problems(choice):
+            refused += 1
+            said.append(f"REFUSED {name}: " + "; ".join(found))
+        elif o.url is not None and (normal := bridge_url(o.url)[0]) != o.url:
+            normalised += 1
+            said.append(f"SENT AS {name}: {o.url!r} -> {normal!r}")
+    return said, refused, normalised
+
+
+def main(argv: list[str] | None = None) -> int:
+    """`sourcing`: check every row of the sourcing table, in a read-only transaction. Exit 1 if any is refused."""
+    args = sys.argv[1:] if argv is None else argv
+    if args != ["sourcing"]:
+        print("usage: python -m vending.purchase_schema sourcing", file=sys.stderr)
+        return 2
+    import psycopg
+
+    from vending import db, settings, sourcing
+    url = settings.require("DATABASE_URL", "Set DATABASE_URL to the database to check.")
+    with psycopg.connect(url, autocommit=True, connect_timeout=db.CONNECT_TIMEOUT,
+                         options=db.session_options(url, "-c default_transaction_read_only=on")) as conn:
+        with conn.transaction():
+            conn.execute("set transaction read only")
+            if conn.execute("show transaction_read_only").fetchone()[0] != "on":
+                print("the transaction isn't read only, so nothing was read", file=sys.stderr)
+                return 2
+            rows = sourcing.options(conn)
+    said, refused, normalised = check_sourcing(rows)
+    print("\n".join(said))
+    print(f"{len(rows)} rows: {len(rows) - refused} the bridge takes ({normalised} sent normalised), "
+          f"{refused} refused.")
+    return 1 if refused else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
