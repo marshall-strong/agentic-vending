@@ -32,7 +32,7 @@ agent can fix the whole plan in one turn instead of one problem per call.
 Prices and floors come from `vending.pricing`, the one place the price rule
 lives. Money is integer cents (or an exact Fraction of a cent), never floats.
 
-Standard library only.
+Standard library only, but for the bridge's link rule (`vending.purchase_schema`, pydantic's `HttpUrl`).
 """
 
 from __future__ import annotations
@@ -41,13 +41,13 @@ import hashlib
 import json
 from collections import defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, tzinfo
 from decimal import Decimal
 from fractions import Fraction
 from urllib.parse import urlparse
 
-from vending import capacity
+from vending import capacity, purchase_schema
 from vending.pricing import (
     DEFAULT_TAX_PERCENT,
     Refusal,
@@ -95,6 +95,17 @@ BACK_STOCK = "back_stock"
 # The floor part for units already in a slot that stay there (`FloorPart.source`). Every other part
 # is a cost of units this visit loads: the closet's lots drawn, or a purchase option's max per unit.
 ON_HAND = "on hand"
+
+# The bridge refuses a line whose alternate is the same product (SKU) as its primary, even at another store
+# (`422 invalid_lines`, `alternate_same_as_primary`; #270), and a second refusal in a day locks submissions until
+# midnight. So the planner drops such an alternate, sends the line without it, and warns with this code.
+ALTERNATE_SAME_SKU_DROPPED = "alternate_same_sku_dropped"
+# Any other alternate (a backup drink) that can't be used is dropped too, with this code: a backup is never worth
+# refusing the order for. The line is sent without it.
+ALTERNATE_DROPPED = "alternate_dropped"
+# One backup drink stands behind at most this many lines: on plan #9 (28 Nov) one listing backed four, so all four
+# would have gone empty if it ran out (#268).
+SUBSTITUTE_SHARE_MAX = 2
 
 # A price as the agent or the database hands it over. See `to_cents`.
 Price = str | Decimal | int
@@ -223,12 +234,18 @@ class DesiredSlot:
     agent gives the product and the sale price; `fill_to` defaults to as
     many of that product as fit in a column. `product=None` asks for an empty slot, which the API
     can't express yet, so it is refused.
+
+    `backup`: another drink the worker buys for this slot's line if its product can't be bought (the line's
+    alternate), as a purchase option with its own `sku` (`vending.planning.backup_option` builds it from that
+    drink's sourcing row). It wins over a product's `Sourcing.alternate`. One that can't be used is dropped with a
+    warning (`ALTERNATE_DROPPED`), never refused.
     """
     slot: str
     keep: bool = False
     product: str | None = None
     sale_price: Price | None = None
     fill_to: int | None = None
+    backup: PurchaseOption | None = None
 
 
 @dataclass(frozen=True)
@@ -314,6 +331,9 @@ class Config:
     wildcard_purchase_cap_cents: int = 8200
     wildcard_slot: str | None = None
     spendable_floor_cents: int = SPENDABLE_FLOOR_CENTS
+    # The most the request's purchases may cost at the worker's maximum, the visit fee aside, or None for no cap of
+    # its own: the day-one fill's $400 (`vending.fill`). Only backups are dropped to keep within it.
+    max_purchases_cents: int | None = None
 
     def __post_init__(self):
         for name, cents in (("price ceiling", self.price_ceiling_cents),
@@ -507,7 +527,9 @@ class _Option:
 @dataclass
 class _Source:
     primary: _Option
-    alternate: _Option | None
+    # The alternate as given, judged per line in step 5 (`_judge_backup`): only another drink is ever sent. The
+    # sourcing table's alternate is always the same drink (one row per SKU and rank), which the bridge refuses (#270).
+    backup: PurchaseOption | None
     extras: int
 
 
@@ -535,6 +557,9 @@ class _Slot:
     purchase: Purchase | None = None
     parts: list[FloorPart] = field(default_factory=list)
     fed_by: str | None = None
+    feeding: tuple = ()                 # pooled: the slots this one's purchase also stocks (`_Slot`s)
+    backup: _Option | None = None       # the line's alternate (another drink), while it is kept
+    backup_raw: PurchaseOption | None = None
 
     @property
     def price_changed(self) -> bool:
@@ -662,33 +687,46 @@ def plan_restock(current: CurrentState, desired: DesiredState, config: Config,
             extra = source.extras
             extras_placed.add(s.product)
         fed = feeds.get(s.slot, ())
-        if source.alternate is not None and source.alternate.sku is not None:
-            if why := _substitute_problem(s, source.alternate.sku, fed, active, capacities, slots, config):
-                refusals.append(Refusal("bad_sourcing", (
-                    f"slot {s.slot}: the alternate {source.alternate.sku} for {s.product} {why}"), s.slot))
         short = s.shortfall + sum(f.from_back_stock for f in fed)
         primary = _size(source.primary, short, extra)
-        alternate = source.alternate and _size(source.alternate, short, extra)
+        given = targets.get(s.slot)
+        raw = given.backup if given is not None and given.backup is not None else source.backup
+        backup, alternate = None, None
+        if raw is not None:
+            backup, alternate, code, why = _judge_backup(
+                raw, s, fed, short, extra, sources, active, capacities, slots, config, now, desired.off_cycle)
+            if code is not None:
+                warnings.append(_dropped(s, raw, code, why))
         s.purchase = Purchase(s.shortfall, primary, alternate, tuple((f.slot, f.from_back_stock) for f in fed))
-        for label, option, planned in (("primary", source.primary, primary),
-                                       ("alternate", source.alternate, alternate)):
-            if option is None:
-                continue
-            part = FloorPart(
-                f"{label} {option.store} {option.units_per_pack}-pack, max {_dollars(option.max_cents)}",
-                Fraction(option.max_cents, option.units_per_pack),
-                pack_floor_cents(option.max_cents, option.units_per_pack, config.tax_percent))
-            # A slot fed by this purchase sells its units, so their cost sets its floor too.
-            for t in (s, *fed):
-                t.parts.append(part)
-            if planned.packs > MAX_PACKS:
-                whom = f"slot {s.slot}" + (f" (for slots {', '.join(t.slot for t in (s, *fed))})" if fed else "")
-                refusals.append(Refusal("too_many_packs", (
-                    f"{whom} needs {planned.packs} {option.units_per_pack}-packs from "
-                    f"{option.store}, and a line takes at most {MAX_PACKS}; use a bigger pack, "
-                    f"or lower fill_to or extra_units_to_closet"), s.slot))
+        s.feeding = fed
+        if alternate is not None:
+            # The alternate exactly as the request would carry it must fit the bridge's schema (#270 review).
+            bad = purchase_schema.choice_problems(_line(s).to_api()["alternate"]) if s.price_cents else []
+            if bad:
+                warnings.append(_dropped(s, raw, ALTERNATE_DROPPED, "doesn't fit the bridge's schema: "
+                                         + "; ".join(bad)))
+                s.purchase = replace(s.purchase, alternate=None)
+            else:
+                s.backup, s.backup_raw = backup, raw
+        # The backup's cost is counted once it is kept (`_settle_backups`).
+        option = source.primary
+        part = FloorPart(
+            f"primary {option.store} {option.units_per_pack}-pack, max {_dollars(option.max_cents)}",
+            Fraction(option.max_cents, option.units_per_pack),
+            pack_floor_cents(option.max_cents, option.units_per_pack, config.tax_percent))
+        # A slot fed by this purchase sells its units, so their cost sets its floor too.
+        for t in (s, *fed):
+            t.parts.append(part)
+        if primary.packs > MAX_PACKS:
+            whom = f"slot {s.slot}" + (f" (for slots {', '.join(t.slot for t in (s, *fed))})" if fed else "")
+            refusals.append(Refusal("too_many_packs", (
+                f"{whom} needs {primary.packs} {option.units_per_pack}-packs from "
+                f"{option.store}, and a line takes at most {MAX_PACKS}; use a bigger pack, "
+                f"or lower fill_to or extra_units_to_closet"), s.slot))
     for product in sources.extras_wanted() - extras_placed:
         warnings.append(f"extra_units_to_closet for {product} ignored: no line buys {product}")
+    # Backups are kept only where they can't cost the order anything but money it has room for.
+    _settle_backups(slots, config, desired.off_cycle, current.balance_cents, warnings)
 
     # 6. Cost: expected at the primary's expected price, max at the dearer option.
     cost = _cost_plan(slots, desired.off_cycle, config, current.balance_cents)
@@ -1098,7 +1136,10 @@ class _Sources:
     def _parse(self, s: Sourcing, from_table: bool) -> _Source | None:
         problems: list[str] = []
         primary = self._option(s.primary, "primary", problems)
-        alternate = s.alternate and self._option(s.alternate, "alternate", problems)
+        if s.primary.sku not in (None, s.product):
+            # The line is the product's: its primary buys that product, never another (#270 review).
+            problems.append(f"the primary names {s.primary.sku!r}, another product than the line's; leave its sku "
+                            "out")
         if isinstance(s.extra_units_to_closet, bool) or not isinstance(s.extra_units_to_closet, int) \
                 or s.extra_units_to_closet < 0:
             problems.append(f"extra_units_to_closet must be a whole number, not {s.extra_units_to_closet!r}")
@@ -1109,30 +1150,43 @@ class _Sources:
         if not from_table:
             # The agent rarely knows the expected price; the table usually does.
             self._borrow_expected(s.product, primary)
-            if alternate is not None:
-                self._borrow_expected(s.product, alternate)
-        for label, option in (("primary", primary), ("alternate", alternate)):
-            # The worker can't pay more than the max, so a max under what the
-            # pack costs leaves the slot empty. The expected price is an
-            # estimate, so the agent may give its own when it knows better.
-            if option and option.expected_cents is not None and option.expected_cents > option.max_cents:
-                whose = "the sourcing table's expected" if option.expected_from_table else "the expected"
-                self._bad.add(s.product)
-                self._refusals.append(Refusal("bad_sourcing", (
-                    f"{s.product}: {label} max_price_per_pack {_dollars(option.max_cents)} is below "
-                    f"{whose} {_dollars(option.expected_cents)}, so the worker couldn't buy it; "
-                    f"raise the max, or give expected_price_per_pack if you know the pack costs less")))
-                return None
-        return _Source(primary, alternate, s.extra_units_to_closet)
+        # The worker can't pay more than the max, so a max under what the
+        # pack costs leaves the slot empty. The expected price is an
+        # estimate, so the agent may give its own when it knows better.
+        if primary.expected_cents is not None and primary.expected_cents > primary.max_cents:
+            whose = "the sourcing table's expected" if primary.expected_from_table else "the expected"
+            self._bad.add(s.product)
+            self._refusals.append(Refusal("bad_sourcing", (
+                f"{s.product}: primary max_price_per_pack {_dollars(primary.max_cents)} is below "
+                f"{whose} {_dollars(primary.expected_cents)}, so the worker couldn't buy it; "
+                f"raise the max, or give expected_price_per_pack if you know the pack costs less")))
+            return None
+        return _Source(primary, s.alternate, s.extra_units_to_closet)
+
+    def backup_option(self, o: PurchaseOption) -> tuple[_Option | None, str | None]:
+        """A backup drink's purchase option checked as any option is: (the option, None), or (None, why not)."""
+        problems: list[str] = []
+        option = self._option(o, "alternate", problems)
+        if option is not None and option.expected_cents is not None and option.expected_cents > option.max_cents:
+            problems.append(f"costs {_dollars(option.expected_cents)} a pack, over its max of "
+                            f"{_dollars(option.max_cents)}")
+        return (None, "; ".join(problems)) if problems else (option, None)
 
     def _option(self, o: PurchaseOption, label: str, problems: list[str]) -> _Option | None:
         before = len(problems)
         if o.store not in self._config.stores:
             problems.append(f"{label} store {o.store!r} is not one of {', '.join(sorted(self._config.stores))}")
+        url = o.url
+        if url:
+            # Sent as the bridge's `HttpUrl` normalises it (a space as %20), so the preview's body and hash are the
+            # submit's; a link it rejects is refused here, at the preview (third review of #273).
+            url, why = purchase_schema.bridge_url(url)
+            if why is not None:
+                problems.append(f"{label} url isn't a link the bridge takes ({why})")
         if o.store == AMAZON:
             if not o.url:
                 problems.append(f"{label} is from Amazon but has no url")
-            elif not _is_amazon_url(o.url):
+            elif url is not None and not _is_amazon_url(url):
                 problems.append(f"{label} url {o.url!r} is not an Amazon link")
         if isinstance(o.units_per_pack, bool) or not isinstance(o.units_per_pack, int) \
                 or not 1 <= o.units_per_pack <= MAX_UNITS_PER_PACK:
@@ -1151,7 +1205,7 @@ class _Sources:
             problems.append(f"{label} pack_description must be 1-{MAX_PACK_DESCRIPTION} characters")
         if len(problems) > before:
             return None
-        return _Option(o.store, o.url, o.units_per_pack, max_cents, expected, o.pack_description, sku=o.sku)
+        return _Option(o.store, url or None, o.units_per_pack, max_cents, expected, o.pack_description, sku=o.sku)
 
     @staticmethod
     def _cents(value: Price, what: str, problems: list[str]) -> int:
@@ -1287,6 +1341,118 @@ def _size(option: _Option, short: int, extra: int) -> PlannedPurchase:
                            packs * option.units_per_pack - short, sku=option.sku)
 
 
+def _judge_backup(raw: PurchaseOption, s: _Slot, fed: tuple, short: int, extra: int, sources: _Sources,
+                  active: set[str], capacities: dict[str, int | None], slots: list[_Slot], config: Config,
+                  now: datetime, off_cycle: bool,
+                  ) -> tuple[_Option | None, PlannedPurchase | None, str | None, str | None]:
+    """Whether a line's alternate can be sent: (option, sized purchase, None, None), or (None, None, code, why).
+
+    Never a refusal: a backup that can't be used is dropped and the line goes without it. The same product as the
+    primary, at another store or not, is what the bridge refuses (`alternate_same_as_primary`, #270): compared on
+    the SKUs the request would carry (`Line._choice`). Anything else is `ALTERNATE_DROPPED`: the option's shape, the
+    bridge's and the slot's rules for another drink (`_substitute_problem`), the share limit, the pack count, the
+    slot's price floor, the store's cutoff and the wildcard's cap."""
+    sku = raw.sku or s.product
+    if sku == s.product:
+        return None, None, ALTERNATE_SAME_SKU_DROPPED, ("is the same product as the primary, which the bridge "
+                                                         "refuses (alternate_same_as_primary); only another drink "
+                                                         "can be an alternate")
+    option, why = sources.backup_option(raw)
+    if option is None:
+        return None, None, ALTERNATE_DROPPED, why
+    if why := _substitute_problem(s, sku, fed, active, capacities, slots, config):
+        return None, None, ALTERNATE_DROPPED, why
+    planned = _size(option, short, extra)
+    if planned.packs > MAX_PACKS:
+        return None, None, ALTERNATE_DROPPED, (f"needs {planned.packs} packs, and a line takes at most {MAX_PACKS}")
+    floor = pack_floor_cents(option.max_cents, option.units_per_pack, config.tax_percent)
+    if s.price_cents is not None and floor > s.price_cents:
+        return None, None, ALTERNATE_DROPPED, (f"would need a price of at least {_dollars(floor)} at its max, above "
+                                               f"the slot's {_dollars(s.price_cents)}")
+    cutoff = config.cutoffs.get(option.store)
+    # The same rule as a primary's (step 7): past a soft cutoff (Amazon) only warns; past a hard one the primary
+    # would be refused, so the backup is dropped.
+    if (not off_cycle and cutoff is not None and option.store not in config.soft_cutoff_stores
+            and _past_cutoff(now.astimezone(_tz(config.timezone)), cutoff, config.week_starts)):
+        return None, None, ALTERNATE_DROPPED, f"is past the {option.store} cutoff for this visit"
+    most = planned.packs * planned.max_price_per_pack_cents
+    if s.slot == config.wildcard_slot and most > config.wildcard_purchase_cap_cents:
+        return None, None, ALTERNATE_DROPPED, (f"could cost {_dollars(most)}, over the wildcard's "
+                                               f"{_dollars(config.wildcard_purchase_cap_cents)} cap")
+    return option, planned, None, None
+
+
+def _dropped(s: _Slot, raw: PurchaseOption, code: str, why: str) -> str:
+    """The warning for a backup dropped from slot `s`'s line."""
+    return (f"{code}: slot {s.slot}: the alternate {raw.sku or s.product} for {s.product} ({raw.store} "
+            f"{raw.units_per_pack}-pack) {why}, so the line is sent without it")
+
+
+def _settle_backups(slots: list[_Slot], config: Config, off_cycle: bool, balance: int, warnings: list[str]) -> None:
+    """Keep the backups judged in step 5 only while the plan can still afford them, then count their costs.
+
+    - The primaries alone decide whether the order fits: the balance, the spendable floor and any cap on the
+      purchases (`Config.max_purchases_cents`). If they don't, every backup goes, so the refusal is about them.
+    - Otherwise each backup is tried once, the wildcard's first, then in slot order, and kept only if, with the
+      ones kept before it, its drink backs at most `SUBSTITUTE_SHARE_MAX` lines, it isn't the wildcard's kept backup
+      in another slot (the wildcard's drink must be in no other slot, `_substitute_problem`), and the worst case
+      (each line at its dearer choice) still fits. So a backup that can't be kept takes no share and no wildcard
+      place from one that can (third review). The rest are dropped: an optional backup never turns an order the
+      primaries can afford into a refusal (#270 review).
+    - Each kept backup's cost per unit is a cost its slot (and a pooled line's slots) carries, for the floor."""
+    candidates = sorted((s for s in slots if s.backup is not None),
+                        key=lambda s: (s.slot != config.wildcard_slot, slots.index(s)))
+
+    def fits() -> bool:
+        cost = _cost_plan(slots, off_cycle, config, balance)
+        purchases = cost.max_cents - cost.visit_fee_cents
+        return (cost.max_cents <= balance
+                and (cost.max_cents == 0 or cost.balance_left_at_max_cents >= config.spendable_floor_cents)
+                and (config.max_purchases_cents is None or purchases <= config.max_purchases_cents))
+
+    held = {s.slot: s.purchase.alternate for s in candidates}
+    for s in candidates:
+        s.purchase = replace(s.purchase, alternate=None)
+    room = fits()
+    backs: dict[str, int] = {}          # lines each backup drink stands behind, among the kept
+    wild: str | None = None             # the wildcard's kept backup drink
+    for s in candidates:
+        sku = s.backup.sku
+        if not room:
+            why = "is dropped with every backup: the order is over what it may spend without them"
+        elif backs.get(sku, 0) >= SUBSTITUTE_SHARE_MAX:
+            why = f"already backs {backs[sku]} other lines, the most one drink may ({SUBSTITUTE_SHARE_MAX})"
+        elif wild == sku:
+            why = f"is the wildcard's backup (slot {config.wildcard_slot}), which must be in no other slot"
+        else:
+            s.purchase = replace(s.purchase, alternate=held[s.slot])
+            if fits():
+                backs[sku] = backs.get(sku, 0) + 1
+                if s.slot == config.wildcard_slot:
+                    wild = sku
+                continue
+            s.purchase = replace(s.purchase, alternate=None)
+            why = ("would put the order's worst case over what it may spend (the balance, the spendable floor or "
+                   "the cap)")
+        _drop_backup(s, why, warnings)
+    for s in slots:
+        if s.backup is None:
+            continue
+        option = s.backup
+        part = FloorPart(
+            f"alternate {option.store} {option.units_per_pack}-pack, max {_dollars(option.max_cents)}",
+            Fraction(option.max_cents, option.units_per_pack),
+            pack_floor_cents(option.max_cents, option.units_per_pack, config.tax_percent))
+        for t in (s, *s.feeding):
+            t.parts.append(part)
+
+
+def _drop_backup(s: _Slot, why: str, warnings: list[str]) -> None:
+    warnings.append(_dropped(s, s.backup_raw, ALTERNATE_DROPPED, why))
+    s.purchase = replace(s.purchase, alternate=None)
+    s.backup = s.backup_raw = None
+
+
 def _substitute_problem(s: _Slot, sku: str, fed: tuple, active: set[str], capacities: dict[str, int | None],
                         slots: list[_Slot], config: Config) -> str | None:
     """Why a substitute alternate (another drink) can't be bought for slot `s`, or None.
@@ -1296,8 +1462,6 @@ def _substitute_problem(s: _Slot, sku: str, fed: tuple, active: set[str], capaci
     under a `change_product` false, outside the floor and the column count. It must fit a column whose capacity is
     known. And the wildcard's drink must stay in one slot: the wildcard's substitute can't be another slot's drink,
     and no other slot's substitute can be the wildcard's."""
-    if sku == s.product:
-        return "is the line's own drink; leave its sku out"
     if sku not in active:
         return "is not active in the catalog"
     if fed:

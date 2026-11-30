@@ -42,7 +42,7 @@ from datetime import datetime, timezone
 from http import HTTPStatus
 from typing import Any, NamedTuple
 
-from vending import settings
+from vending import purchase_schema, settings
 
 TIMEOUT_SECONDS = 20
 # What a session id looks like before a log line or a URL names it: the bridge's ids are 32 hex digits
@@ -176,6 +176,30 @@ class BridgeRateLimited(BridgeError):
     """Still `429` after every retry. Later calls in the same run would only make it worse."""
 
 
+# The purchase route. A body for it is checked before it is sent (`vending.purchase_schema`).
+PURCHASE_ROUTE = "/api/v1/purchase-requests"
+SAME_SKU_ALTERNATE = purchase_schema.SAME_SKU_ALTERNATE
+INVALID_BODY = purchase_schema.INVALID_BODY
+
+
+class BridgeRefusedLocally(BridgeError):
+    """A purchase body we never sent: the bridge would refuse it, for its schema (`INVALID_BODY`) or for a line whose
+    alternate is the primary's own product (`SAME_SKU_ALTERNATE`, #270), and a second refusal in a day locks
+    submissions until midnight. Raised before any connection is opened, so nothing left this machine. `code` is the
+    first problem's code; `problems` are (code, message)."""
+
+    def __init__(self, found: list[tuple[str, str]]):
+        super().__init__(f"{found[0][0]}: not sent: " + "; ".join(message for _, message in found))
+        self.code, self.problems = found[0][0], found
+
+
+def _check_purchase(path: str, body: object) -> None:
+    """Raise `BridgeRefusedLocally` for a purchase body the bridge would refuse, checked as the JSON it would be
+    sent as (`purchase_schema.problems`)."""
+    if path.split("?", 1)[0].rstrip("/") == PURCHASE_ROUTE and (found := purchase_schema.problems(body)):
+        raise BridgeRefusedLocally(found)
+
+
 class Bridge:
     def __init__(self, base_url: str | None = None, api_key: str | None = None):
         self.base_url = (base_url or settings.require(
@@ -217,7 +241,11 @@ class Bridge:
         A redirect isn't followed: it comes back as `BridgeAnswered` with its
         `3xx`. urllib would follow a `303` with a GET, and that GET's status
         would pass for the bridge's answer to the POST.
+
+        A purchase body the bridge would refuse (its schema, or a same-SKU alternate) raises `BridgeRefusedLocally`
+        before anything is sent.
         """
+        _check_purchase(path, body)
         return json.loads(self._once("POST", path, body, keep_body=True, redirects=False))
 
     def post_answer(self, path: str, body: dict, *, ready: Callable[[], None] | None = None) -> PostAnswer:
@@ -237,10 +265,14 @@ class Bridge:
         submit tool's last checks, with the clock read at that moment, so a slow connect can't carry a send past a
         cutoff. Whatever it raises closes the connection and goes up unchanged: nothing was sent.
 
+        A purchase body the bridge would refuse (its schema, or a same-SKU alternate) raises `BridgeRefusedLocally`
+        before the connection is opened: nothing is sent (#270).
+
         It uses `http.client` directly, not urllib, so no redirect is followed and connecting is its own step.
         It honors `http_proxy`, `https_proxy` and `no_proxy` as urllib does for the rest of this client
         (`_route`): on Azure the bridge is reachable only through Tailscale's proxy (`docker/entrypoint.sh`).
         """
+        _check_purchase(path, body)
         response, data = self._exchange(
             "POST", path, json.dumps(body).encode(),
             {"Content-Type": "application/json", "Accept": "application/json", "Accept-Encoding": "identity"},

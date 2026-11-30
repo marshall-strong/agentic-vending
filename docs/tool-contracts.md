@@ -290,7 +290,18 @@ agent starts a run knowing how fresh each number is. It does not replace `get_ac
 - **Inputs**: `desired`, the state all our slots should be in after the next visit:
   - `slots`: each with `slot`, and either `keep: true` or a `product` (catalog SKU), a
     `sale_price` (shelf price including tax, such as `"2.50"`) and an optional `fill_to` (units on
-    the rail after the visit; omitted means fill the column).
+    the rail after the visit; omitted means fill the column). Optional `backup`: another drink
+    (catalog SKU) the worker buys for the slot if its product can't be bought. It is the line's
+    alternate, bought at that drink's checked primary sourcing row. Only for a slot that is empty
+    now; one drink backs at most 2 lines; the worst case counts the dearer choice. The primaries
+    alone decide whether the order fits the balance and the spendable floor; backups are kept, in
+    slot order, only while it still fits. Past the Amazon cutoff an Amazon backup only warns, as a
+    primary does; past an in-store cutoff an in-store backup is dropped. The send checks the cutoffs
+    again with the body fixed by the hash, so a backup whose in-store cutoff passes between preview
+    and send refuses that send (`past_cutoff`), as a primary's does; preview again to drop it. The
+    scheduled run is Thursday noon, well before Thursday 23:59. One that can't be used is
+    dropped with a warning (`alternate_dropped`, or `alternate_same_sku_dropped` for the slot's own
+    product), never refused.
   - `off_cycle`: `true` asks for a midweek visit, which costs the midweek fee ($25 by default).
   - `sourcing`: per product to buy, a `primary` and optional `alternate` purchase option (`store`,
     one of `Walmart`, `Costco`, `Amazon`, `BJs`; `units_per_pack` 1 to 60; `max_price_per_pack`;
@@ -299,6 +310,9 @@ agent starts a run knowing how fresh each number is. It does not replace `get_ac
     sourcing table says (`docs/sourcing.md`), with a warning when that price is over 7 days old.
     An option given without `expected_price_per_pack` borrows the table's expected price for the
     same store and pack, for cost and for the max check, with the same warning when it is old.
+    An `alternate` is the same product, which the bridge refuses even at another store
+    (`alternate_same_as_primary`, #270), so it is never sent: the plan drops it, and the table's
+    alternate row too, and warns `alternate_same_sku_dropped`. It refuses nothing.
 - **Outputs**: `success` (whether the plan could be submitted as it stands); `plan_hash` (only for
   a plan with no refusals); `lines`, one per slot that changes, with the exact request body in
   `api`; `directive`, the instructions the worker will read; `cost` (`expected`, `max`,

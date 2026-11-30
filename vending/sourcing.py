@@ -3,7 +3,7 @@
     python -m vending.sourcing                          # every row, with how old its price is
     python -m vending.sourcing set SKU --store Amazon --pack 24 --price 34.99 \\
         --url https://www.amazon.com/dp/... --by NAME   # add or replace a product's primary option
-    python -m vending.sourcing set SKU --alternate ...  # the same for its alternate
+    python -m vending.sourcing set SKU --alternate ...  # the same for its alternate: another store's price only
     python -m vending.sourcing remove SKU [--alternate] --by NAME
     python -m vending.sourcing import FILE.csv --by NAME
 

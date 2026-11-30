@@ -23,6 +23,7 @@ The project brief asks for a "documented restock and dispatch policy, with the d
 | What a visit can change | At any restock visit, the free Friday one or a paid $25 midweek one, any of our slots can be changed (any drink, price or stock, a full fresh board), within the request API and the wildcard rules, with no limit on units or lines. A confirmed fact | Kevin, 19 Nov |
 | Open requests | One at a time today; David may lift this | `docs/process-map.md`; #106 row 12 |
 | Column capacity | Varies by package size | [Column capacity](capacity.md) |
+| A line's backup (its `alternate`) | Only a different product (SKU) from the primary. The bridge refuses the same drink at another store or pack (`alternate_same_as_primary`) and the whole request with it; the planner drops one before sending and warns `alternate_same_sku_dropped`. The agent may name a `backup` drink for an empty slot instead; one it can't use is dropped (`alternate_dropped`) |  `docs/dex-bridge.md`; #270 |
 | Sales tax inside the shelf price | 8% | `vending/pricing.py`, config `tax_percent` |
 | Competition start | Thu 3 Dec, 00:00 ET (settled, A24; the 20 Nov email's "1 or 2 Dec" is when stocking is finished). Staff empty the machine and fill all 20 slots to capacity from our $600 on Mon 30 Nov (David to confirm the $600 part; whether a slot may take fewer units is still asked, #102). The ledger opening is recorded before that fill. | #106 rows 2 and 3; #107; `planning/2026-11-20-david-update.md` |
 | Run length | to the end of run week 9 | `docs/agent/rules-card.md` |

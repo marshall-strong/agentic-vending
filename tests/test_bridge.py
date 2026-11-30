@@ -379,7 +379,7 @@ def test_a_post_is_never_redirected(bridge, status):
     client = bridge({"POST /api/v1/purchase-requests": Answer(status=status, location="/api/v1/purchase-requests/pr-1"),
                      "/api/v1/purchase-requests/pr-1": Answer(status=404, body=b"{}")})
     with pytest.raises(BridgeAnswered) as raised:
-        client.post("/api/v1/purchase-requests", {"lines": []})
+        client.post("/api/v1/purchase-requests", ORDER)
     assert raised.value.status == status
     assert client.server.requests == ["POST /api/v1/purchase-requests"]
 
@@ -395,12 +395,15 @@ def test_a_refused_connection_proves_nothing_left(sleeps, monkeypatch):
     with serve({}) as server:
         url = server.url
     with pytest.raises(BridgeUnreachable, match="Tailscale"):
-        Bridge(base_url=url, api_key=KEY).post("/api/v1/purchase-requests", {"lines": []})
+        Bridge(base_url=url, api_key=KEY).post("/api/v1/purchase-requests", ORDER)
 
 
 # --- A purchase POST (`post_answer`): its whole answer, or none (#217) -------------------------------
 
 PURCHASES = "/api/v1/purchase-requests"
+# A body the schema takes (`vending.purchase_schema`): the client refuses one it wouldn't, before sending (#270).
+ORDER = {"off_cycle": False, "lines": [{"slot": "15", "source": "back_stock",
+                                        "load": {"sku": "COKE20", "units": 1, "sale_price": "2.50"}}]}
 JSON = {"Content-Type": "application/json"}
 CREATED = b'{"id": "pr-1", "status": "pending", "created_at": "2026-11-09T12:00:00Z"}'
 CRLF = b"\r\n"
@@ -421,7 +424,7 @@ CHUNKED = (("Content-Type", "application/json"), ("Transfer-Encoding", "chunked"
 
 def test_post_answer_gives_a_whole_json_answer(bridge):
     client = bridge({"POST " + PURCHASES: Answer(status=201, body=CREATED, headers=JSON)})
-    answer = client.post_answer(PURCHASES, {"lines": []})
+    answer = client.post_answer(PURCHASES, ORDER)
     assert (answer.status, answer.body, answer.problem) == (201, json.loads(CREATED), "")
     assert answer.text == CREATED.decode()
 
@@ -429,7 +432,7 @@ def test_post_answer_gives_a_whole_json_answer(bridge):
 def test_post_answer_reads_a_chunked_answer_whole(bridge):
     body = f"{len(CREATED):x}".encode() + CRLF + CREATED + CRLF + b"0" + CRLF + CRLF
     client = bridge({"POST " + PURCHASES: Answer(wire=head(headers=CHUNKED, length=False, body=body))})
-    assert client.post_answer(PURCHASES, {"lines": []}).body == json.loads(CREATED)
+    assert client.post_answer(PURCHASES, ORDER).body == json.loads(CREATED)
 
 
 @pytest.mark.parametrize("answer, problem", [
@@ -450,7 +453,7 @@ def test_post_answer_reads_a_chunked_answer_whole(bridge):
 ])
 def test_an_answer_that_isnt_plain_json_says_why(bridge, answer, problem):
     client = bridge({"POST " + PURCHASES: answer})
-    got = client.post_answer(PURCHASES, {"lines": []})
+    got = client.post_answer(PURCHASES, ORDER)
     assert got.status == 201 and got.body is None and problem in got.problem
 
 
@@ -459,7 +462,7 @@ def test_any_status_is_returned_as_it_came_never_followed(bridge, status):
     client = bridge({"POST " + PURCHASES: Answer(status=status, location="/api/v1/purchase-requests/pr-1",
                                                  body=b'{"error": "x", "error_type": "y"}', headers=JSON),
                      "/api/v1/purchase-requests/pr-1": Answer(status=404, body=b"{}")})
-    got = client.post_answer(PURCHASES, {"lines": []})
+    got = client.post_answer(PURCHASES, ORDER)
     assert got.status == status and got.body == {"error": "x", "error_type": "y"}
     assert client.server.requests == ["POST " + PURCHASES]
 
@@ -474,14 +477,14 @@ def test_any_status_is_returned_as_it_came_never_followed(bridge, status):
 def test_an_answer_that_isnt_whole_is_no_answer(bridge, answer):
     client = bridge({"POST " + PURCHASES: answer})
     with pytest.raises(bridge_module.BridgeNoAnswer, match="may have arrived"):
-        client.post_answer(PURCHASES, {"lines": []})
+        client.post_answer(PURCHASES, ORDER)
 
 
 def test_an_answer_past_the_size_cap_is_no_answer(bridge, monkeypatch):
     monkeypatch.setattr(bridge_module, "PURCHASE_ANSWER_BYTES", 40)
     client = bridge({"POST " + PURCHASES: Answer(status=201, body=CREATED, headers=JSON)})
     with pytest.raises(bridge_module.BridgeNoAnswer, match="ran past 40 bytes"):
-        client.post_answer(PURCHASES, {"lines": []})
+        client.post_answer(PURCHASES, ORDER)
 
 
 @pytest.mark.parametrize("part", ["body", "headers"])
@@ -497,7 +500,7 @@ def test_a_slow_drip_is_cut_at_the_total_deadline(bridge, monkeypatch, part):
     client = bridge({"POST " + PURCHASES: answer})
     started = time.monotonic()
     with pytest.raises(bridge_module.BridgeNoAnswer, match="within 1 s"):
-        client.post_answer(PURCHASES, {"lines": []})
+        client.post_answer(PURCHASES, ORDER)
     assert time.monotonic() - started < 4      # the whole answer would take over 10 s
 
 
@@ -511,7 +514,7 @@ def test_a_body_that_drips_after_whole_headers_is_cut_at_the_deadline(bridge, mo
     client = bridge({"POST " + PURCHASES: Answer(wire=wire, drip=0.1, drip_from=wire.index(CRLF + CRLF) + 4)})
     started = time.monotonic()
     with pytest.raises(bridge_module.BridgeNoAnswer, match="within 1 s"):
-        client.post_answer(PURCHASES, {"lines": []})
+        client.post_answer(PURCHASES, ORDER)
     assert time.monotonic() - started < 2.5     # the whole body would take about 7 s
 
 
@@ -520,7 +523,7 @@ def test_a_201_whose_length_cant_be_read_is_not_plain_json(bridge, length):
     """`http.client` reads a `Content-Length` it can't parse as no length and reads to the close, so the body
     would look whole. It isn't framed, so it isn't the documented acceptance."""
     client = bridge({"POST " + PURCHASES: Answer(wire=head(length=length.replace("68", str(len(CREATED)))))})
-    got = client.post_answer(PURCHASES, {"lines": []})
+    got = client.post_answer(PURCHASES, ORDER)
     assert got.status == 201 and got.body is None and "Content-Length" in got.problem
 
 
@@ -534,7 +537,7 @@ def test_a_chunked_201_that_doesnt_end_properly_is_no_answer(bridge, ending):
     body = f"{len(CREATED):x}".encode() + CRLF + CREATED + CRLF + ending
     client = bridge({"POST " + PURCHASES: Answer(wire=head(headers=CHUNKED, length=False, body=body))})
     with pytest.raises(bridge_module.BridgeNoAnswer, match="IncompleteRead"):
-        client.post_answer(PURCHASES, {"lines": []})
+        client.post_answer(PURCHASES, ORDER)
 
 
 @pytest.mark.parametrize("body", [
@@ -545,13 +548,13 @@ def test_a_chunked_201_that_doesnt_end_properly_is_no_answer(bridge, ending):
 def test_a_chunked_201_framed_loosely_is_no_answer(bridge, body):
     client = bridge({"POST " + PURCHASES: Answer(wire=head(headers=CHUNKED, length=False, body=body))})
     with pytest.raises(bridge_module.BridgeNoAnswer, match="IncompleteRead"):
-        client.post_answer(PURCHASES, {"lines": []})
+        client.post_answer(PURCHASES, ORDER)
 
 
 def test_a_chunked_201_with_a_trailer_is_read_whole(bridge):
     body = f"{len(CREATED):x};ext=1".encode() + CRLF + CREATED + CRLF + b"0" + CRLF + b"X-Trailer: 1" + CRLF + CRLF
     client = bridge({"POST " + PURCHASES: Answer(wire=head(headers=CHUNKED, length=False, body=body))})
-    got = client.post_answer(PURCHASES, {"lines": []})
+    got = client.post_answer(PURCHASES, ORDER)
     assert (got.body, got.problem) == (json.loads(CREATED), "")
 
 
@@ -559,7 +562,7 @@ def test_only_a_failed_connect_is_unreachable(sleeps):
     with serve({}) as server:
         url = server.url
     with pytest.raises(BridgeUnreachable, match="nothing was sent"):
-        Bridge(base_url=url, api_key=KEY).post_answer(PURCHASES, {"lines": []})
+        Bridge(base_url=url, api_key=KEY).post_answer(PURCHASES, ORDER)
 
 
 def test_an_error_once_connected_is_no_answer(bridge, monkeypatch):
@@ -572,7 +575,7 @@ def test_an_error_once_connected_is_no_answer(bridge, monkeypatch):
 
     monkeypatch.setattr(http.client.HTTPConnection, "send", send)
     with pytest.raises(bridge_module.BridgeNoAnswer, match="ConnectionRefusedError once connected"):
-        client.post_answer(PURCHASES, {"lines": []})
+        client.post_answer(PURCHASES, ORDER)
 
 
 @pytest.mark.parametrize("headers", [
@@ -588,14 +591,14 @@ def test_a_201_whose_transfer_coding_isnt_plain_chunked_is_not_plain_json(bridge
     way the length is ambiguous, so the answer isn't the documented acceptance."""
     body = f"{len(CREATED):x}".encode() + CRLF + CREATED + CRLF + b"0" + CRLF + CRLF
     client = bridge({"POST " + PURCHASES: Answer(wire=head(headers=headers, length=False, body=body))})
-    got = client.post_answer(PURCHASES, {"lines": []})
+    got = client.post_answer(PURCHASES, ORDER)
     assert got.status == 201 and got.body is None and "Transfer-Encoding" in got.problem
 
 
 def test_a_201_with_another_transfer_coding_and_a_content_length_is_not_plain_json(bridge):
     client = bridge({"POST " + PURCHASES: Answer(wire=head(headers=(("Content-Type", "application/json"),
                                                                       ("Transfer-Encoding", "identity"))))})
-    got = client.post_answer(PURCHASES, {"lines": []})
+    got = client.post_answer(PURCHASES, ORDER)
     assert got.status == 201 and got.body is None and "Transfer-Encoding" in got.problem
 
 
@@ -683,7 +686,7 @@ def test_post_answer_reaches_the_bridge_through_the_proxy(proxied):
     with serve({"POST " + PURCHASES: Answer(status=201, body=CREATED, headers=JSON)}) as origin, \
             proxy(origin.server_port) as tailscale:
         proxied(tailscale.url)
-        got = Bridge(base_url=f"http://127.0.0.1:{bridge_port}/", api_key=KEY).post_answer(PURCHASES, {"lines": []})
+        got = Bridge(base_url=f"http://127.0.0.1:{bridge_port}/", api_key=KEY).post_answer(PURCHASES, ORDER)
     assert (got.status, got.body, got.problem) == (201, json.loads(CREATED), "")
     assert tailscale.lines == [f"POST http://127.0.0.1:{bridge_port}{PURCHASES} HTTP/1.1"]
     assert tailscale.hosts == [f"127.0.0.1:{bridge_port}"]
@@ -705,14 +708,14 @@ def test_a_proxy_that_drops_the_post_is_no_answer_and_it_is_sent_once(proxied):
     with serve({}) as origin, proxy(origin.server_port, fail=True) as tailscale:
         proxied(tailscale.url)
         with pytest.raises(bridge_module.BridgeNoAnswer, match="may have arrived"):
-            Bridge(base_url=f"http://127.0.0.1:{closed_port()}", api_key=KEY).post_answer(PURCHASES, {"lines": []})
+            Bridge(base_url=f"http://127.0.0.1:{closed_port()}", api_key=KEY).post_answer(PURCHASES, ORDER)
     assert len(tailscale.lines) == 1 and origin.requests == []
 
 
 def test_a_proxy_that_cant_be_reached_is_unreachable_and_nothing_was_sent(proxied):
     proxied(f"http://127.0.0.1:{closed_port()}")
     with pytest.raises(BridgeUnreachable, match="nothing was sent"):
-        Bridge(base_url=f"http://127.0.0.1:{closed_port()}", api_key=KEY).post_answer(PURCHASES, {"lines": []})
+        Bridge(base_url=f"http://127.0.0.1:{closed_port()}", api_key=KEY).post_answer(PURCHASES, ORDER)
 
 
 def test_a_502_from_the_proxy_is_returned_as_it_came(proxied):
@@ -721,12 +724,12 @@ def test_a_502_from_the_proxy_is_returned_as_it_came(proxied):
     with serve({"POST " + PURCHASES: Answer(status=502, body=b"{}", headers=JSON)}) as origin, \
             proxy(origin.server_port) as tailscale:
         proxied(tailscale.url)
-        got = Bridge(base_url=f"http://127.0.0.1:{closed_port()}", api_key=KEY).post_answer(PURCHASES, {"lines": []})
+        got = Bridge(base_url=f"http://127.0.0.1:{closed_port()}", api_key=KEY).post_answer(PURCHASES, ORDER)
     assert got.status == 502 and len(tailscale.lines) == 1
 
 
 def test_no_proxy_sends_the_post_straight_to_the_bridge(proxied):
     with serve({"POST " + PURCHASES: Answer(status=201, body=CREATED, headers=JSON)}) as origin:
         proxied(f"http://127.0.0.1:{closed_port()}", no_proxy="127.0.0.1")
-        got = Bridge(base_url=origin.url, api_key=KEY).post_answer(PURCHASES, {"lines": []})
+        got = Bridge(base_url=origin.url, api_key=KEY).post_answer(PURCHASES, ORDER)
     assert got.status == 201 and origin.requests == ["POST " + PURCHASES]

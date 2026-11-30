@@ -12,7 +12,7 @@ import pytest
 psycopg = pytest.importorskip("psycopg")
 pytest.importorskip("anthropic")
 
-from vending import alternates, config, planner, price_search, sourcing  # noqa: E402
+from vending import config, planner, price_search, sourcing  # noqa: E402
 from tests.test_price_search import (BEFORE, LIVE, PAGES, PLAIN, SKU, URL, Client, at_store, command,  # noqa: E402,F401
                                      connect, failing, found, lookup, picked_plan, row, searched, searcher,
                                      set_row)
@@ -464,7 +464,6 @@ def test_stopped_compare_does_not_vouch_for_outliers(connect, monkeypatch, cap, 
                 "select id, store, kind, outcome, units_per_pack, price_cents, url, stock, model, asked_min, asked_max"
                 " from price_lookups where store = %s", (store,)).fetchall()
             assert audit[3] == "likely_misread"
-            assert not alternates.usable(audit, store, lambda _: True)
 
 
 def test_peer_prices_match_catalog_size(connect):

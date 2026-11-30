@@ -62,6 +62,8 @@ class Gathered:
     sourcing_rows: tuple[sourcing.Option, ...] = ()   # the table rows the planner was given
     opening_at: datetime | None = None                # the ledger's opening the balance counted from
     opening: ledger.Entry | None = None               # that opening's entry, to tell the test one (#215)
+    # Backups dropped before planning (`vending.fill.with_substitutes`), as plan warnings; never refusals.
+    backup_warnings: tuple[str, ...] = ()
 
 
 def planner_config(conn: psycopg.Connection, *, stale_wildcard_unset: bool = False) -> planner.Config:
@@ -264,10 +266,14 @@ def _bridge_catalog(bridge: Bridge) -> list[dict]:
     return products
 
 
-def to_planner(desired: schema.DesiredState, *, pool: bool = False) -> planner.DesiredState:
-    """The validated tool input as the planner's dataclasses. `pool` is never the agent's: see the planner."""
+def to_planner(desired: schema.DesiredState, *, pool: bool = False,
+               backups: dict[str, planner.PurchaseOption] | None = None) -> planner.DesiredState:
+    """The validated tool input as the planner's dataclasses. `pool` is never the agent's: see the planner.
+    `backups`: each slot's backup drink as a purchase option (`backup_option`)."""
+    backups = backups or {}
     return planner.DesiredState(
-        slots=tuple(planner.DesiredSlot(s.slot, s.keep, s.product, s.sale_price, s.fill_to) for s in desired.slots),
+        slots=tuple(planner.DesiredSlot(s.slot, s.keep, s.product, s.sale_price, s.fill_to, backups.get(s.slot))
+                    for s in desired.slots),
         off_cycle=desired.off_cycle,
         sourcing=tuple(
             planner.Sourcing(
@@ -319,12 +325,61 @@ def plan_gathered(gathered: Gathered, desired: schema.DesiredState, *, pool: boo
     """The planner's answer for `desired` on what `gather_live` read. Pure: no database, no bridge.
 
     The preview, the submit and the midweek wake check (`vending.midweek_wake`) all plan through
-    here, so the same desired state always gets the same lines, cost and refusals."""
-    result = planner.plan_restock(gathered.current, to_planner(desired, pool=pool), gathered.config, gathered.now)
-    stale = _stale_table_prices(gathered.sourcing_rows, result, desired, gathered.now)
-    if stale:
-        result = replace(result, warnings=(*result.warnings, *stale))
+    here, so the same desired state always gets the same lines, cost and refusals.
+
+    A slot's `backup` drink becomes its line's alternate, bought as that drink's checked primary row says
+    (`backup_option`); one that can't be bought that way is dropped with a warning, and the planner judges the rest
+    (`planner._judge_backup`)."""
+    backups, dropped = slot_backups(gathered, desired)
+    result = planner.plan_restock(gathered.current, to_planner(desired, pool=pool, backups=backups),
+                                  gathered.config, gathered.now)
+    buying = {line.slot for line in result.lines if line.purchase is not None}
+    extra = [*gathered.backup_warnings, *(why for slot, why in dropped if slot in buying),
+             *_stale_table_prices(gathered.sourcing_rows, result, desired, gathered.now)]
+    if extra:
+        result = replace(result, warnings=(*result.warnings, *extra))
     return result
+
+
+def backup_option(rows: tuple[sourcing.Option, ...], sku: str, now: datetime,
+                  max_cents: int | None = None) -> tuple[planner.PurchaseOption | None, str | None]:
+    """A backup drink (a line's alternate) as the purchase option the request sends: that drink's own primary
+    sourcing row, its store, pack, link and expected price, with its max held to `max_cents` when given. The fill's
+    substitutes (`vending.fill.with_substitutes`) and the agent's `backup` are built here alike. (None, why) when
+    the row has no checked price or one over a week old (`sourcing.Option.is_stale`)."""
+    row = next((o for o in rows if o.sku == sku and o.rank == "primary"), None)
+    if row is None or not row.store or row.expected_cents is None:
+        return None, "has no checked primary price in the sourcing table"
+    if row.is_stale(now):
+        return None, f"has a price checked {row.checked_at:%Y-%m-%d}, over a week ago"
+    most = row.max_cents if max_cents is None else min(row.max_cents, max_cents)
+    return planner.PurchaseOption(store=row.store, units_per_pack=row.units_per_pack, max_price_per_pack=most,
+                                  url=row.url, expected_price_per_pack=row.expected_cents,
+                                  pack_description=row.pack_description, sku=sku), None
+
+
+def slot_backups(gathered: Gathered, desired: schema.DesiredState
+                 ) -> tuple[dict[str, planner.PurchaseOption], list[tuple[str, str]]]:
+    """Each slot's `backup` drink as a purchase option, and (slot, warning) for each that can't be one. The same
+    product as the slot's own is `alternate_same_sku_dropped`: the bridge refuses it (#270)."""
+    backups: dict[str, planner.PurchaseOption] = {}
+    dropped: list[tuple[str, str]] = []
+    for s in desired.slots:
+        if s.keep or not s.product or not s.backup:
+            continue
+        sku = s.backup.strip()
+        if sku == s.product:
+            dropped.append((s.slot, f"{planner.ALTERNATE_SAME_SKU_DROPPED}: slot {s.slot}: the alternate {sku} for "
+                                    f"{s.product} is the same product as the primary, which the bridge refuses "
+                                    "(alternate_same_as_primary), so the line is sent without it"))
+            continue
+        option, why = backup_option(gathered.sourcing_rows, sku, gathered.now)
+        if option is None:
+            dropped.append((s.slot, f"{planner.ALTERNATE_DROPPED}: slot {s.slot}: the alternate {sku} for "
+                                    f"{s.product} {why}, so the line is sent without it"))
+            continue
+        backups[s.slot] = option
+    return backups, dropped
 
 
 def _stale_table_prices(rows: tuple[sourcing.Option, ...], result: planner.Plan, desired: schema.DesiredState,
@@ -332,40 +387,33 @@ def _stale_table_prices(rows: tuple[sourcing.Option, ...], result: planner.Plan,
     """A warning for each sourcing-table price over a week old that this plan uses.
 
     The plan uses a row in two ways:
-    - a product the agent gave no sourcing for is bought as the table says: its primary, and its
-      alternate when the line has one;
-    - for the agent's own option with no expected price, the planner borrows the expected price of
-      the first table row for that product with the same store and pack, primary first
-      (`planner._Sources._borrow_expected`), and uses it for the plan's cost.
+    - a product the agent gave no sourcing for is bought from the table's primary. Never from its alternate: that is
+      the same drink at another store, which the bridge refuses as an alternate, so the planner drops it (#270);
+    - for the agent's own primary with no expected price, the planner borrows the expected price of the first table
+      row for that product with the same store and pack, primary first (`planner._Sources._borrow_expected`), and
+      uses it for the plan's cost.
     Rows the plan doesn't use say nothing.
     """
     given = {s.product: s for s in desired.sourcing}
     by_key = {(o.sku, o.rank): o for o in rows}
-    bought: dict[str, set[str]] = {}
-    for line in result.lines:
-        if line.purchase is not None:
-            bought.setdefault(line.product, {"primary"})
-            if line.purchase.alternate is not None:
-                bought[line.product].add("alternate")
+    bought = sorted({line.product for line in result.lines if line.purchase is not None})
     warnings = []
-    for product, ranks in sorted(bought.items()):
+    for product in bought:
         if product not in given:
-            for rank in ("primary", "alternate"):
-                o = by_key.get((product, rank))
-                if rank in ranks and o is not None and o.is_stale(now):
-                    warnings.append(_stale_warning(o, now, f"the sourcing table's {rank} price"))
+            o = by_key.get((product, "primary"))
+            if o is not None and o.is_stale(now):
+                warnings.append(_stale_warning(o, now, "the sourcing table's primary price"))
             continue
-        entry = given[product]
-        for rank, mine in (("primary", entry.primary), ("alternate", entry.alternate)):
-            if rank not in ranks or mine is None or mine.expected_price_per_pack is not None:
-                continue
-            lent = next((o for o in (by_key.get((product, "primary")), by_key.get((product, "alternate")))
-                         if o is not None and o.store == mine.store and o.units_per_pack == mine.units_per_pack
-                         and o.expected_cents is not None), None)
-            if lent is not None and lent.is_stale(now):
-                warnings.append(_stale_warning(
-                    lent, now, f"your {rank} option gave no expected price, so the plan's cost uses the "
-                    f"sourcing table's {lent.rank} price"))
+        mine = given[product].primary
+        if mine.expected_price_per_pack is not None:
+            continue
+        lent = next((o for o in (by_key.get((product, "primary")), by_key.get((product, "alternate")))
+                     if o is not None and o.store == mine.store and o.units_per_pack == mine.units_per_pack
+                     and o.expected_cents is not None), None)
+        if lent is not None and lent.is_stale(now):
+            warnings.append(_stale_warning(
+                lent, now, f"your primary option gave no expected price, so the plan's cost uses the "
+                f"sourcing table's {lent.rank} price"))
     return warnings
 
 

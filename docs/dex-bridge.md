@@ -170,13 +170,39 @@ to 500 characters) and `lines`, one per slot.
   closet, with its `sale_price`. The bridge doesn't check that we have them.
 - **Every choice carries a `sale_price`:** tax included, steps of 0.05, at most $10.00.
   Money can be a number or a string (`2.95` or `"2.95"`).
-- **The alternate has its own `sku` and `sale_price`,** so it can be a different product
-  at a different price.
+- **The alternate must be a different product (SKU) from the primary.** The same drink at
+  another store, or in another pack, is refused: `422 invalid_lines` with
+  `alternate_same_as_primary` ("the alternate must be a different product from the primary"),
+  and the whole request with it. We read the code as "the same listing" until the day-one fill
+  was refused for 12 such lines on 28 Nov (#270). The alternate has its own `sku` and
+  `sale_price`, so it is another drink at its own price. Our planner never sends a same-SKU
+  alternate: it drops it before any bridge call and says so with the warning
+  `alternate_same_sku_dropped` (`vending.planner`), so the preview shows what the submit sends.
+  Our only alternates are other drinks: the fill's substitutes (`fill_substitutes`,
+  `python -m vending.alternates`) and a slot's `backup` drink the agent names. Each is sent as
+  a full `PurchaseChoice` (`sku`, `store`, `packs`, `units_per_pack`, `max_price_per_pack`,
+  `sale_price`, `change_product`, and `url` for Amazon) from that drink's own sourcing row.
+- **Every body is checked against the schema before it is sent.** `vending.purchase_schema`
+  encodes `PurchaseRequestCreate` from `bridge-openapi-2026-11-20.json` (lengths: SKU 64, URL
+  2,083, pack description 100, slot 8, note 500; the store names; packs 1-20, units per pack
+  1-60, back-stock units 1-200, at most 40 lines; the money ranges; no extra fields). A test
+  checks the rules against the file. A link is the bridge's own rule, pydantic's `HttpUrl`
+  (the bridge is FastAPI): never stricter than the bridge. The string sent is decided once
+  (`purchase_schema.bridge_url`): the link as `HttpUrl` writes it (a lower-case host, a space as
+  `%20`, a unicode host as punycode) when that passes, length included; else the link as given,
+  which passed (percent-encoding can push a long accented link over 2,083 characters). So the
+  preview's hash and the submit carry the same link. A primary is refused (at the preview), or a
+  backup dropped, only for a link `HttpUrl` rejects as given: no host, not http(s), a bad port,
+  or over 2,083 characters. Receipt pricing compares links in the same canonical form. `python -m vending.purchase_schema sourcing` checks every sourcing row this way, read
+  only. The planner drops a backup whose choice wouldn't fit (`alternate_dropped`). The submit, before the attempt is saved, and the client, before any
+  byte is written, refuse a body that wouldn't fit (`purchase_body_invalid`) or that has a
+  same-SKU alternate (`same_sku_alternate`), checked as the JSON that would be sent.
 - **`change_product` must be `true` exactly when the choice isn't what the slot holds now.**
   An empty slot accepts either.
 - **Every line is checked at once.** A `422 invalid_lines` lists every problem, each with
   an `error_type`: `duplicate_slot`, `unknown_slot`, `slot_not_owned`, `unknown_sku`,
-  `product_not_orderable`, `alternate_same_as_primary`, `unacknowledged_product_change`,
+  `product_not_orderable`, `alternate_same_as_primary` (the alternate's SKU is the primary's),
+  `unacknowledged_product_change`,
   `unexpected_product_change`.
 - **`429 too_many_open_requests`** means we must wait for earlier requests to be decided.
   The spec doesn't say how many may be open.

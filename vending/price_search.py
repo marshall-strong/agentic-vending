@@ -28,8 +28,9 @@ $1 a day doesn't count them. It prints each lookup's cost and the run's total.
 
 **Order at the lowest price** (Kevin, 23 Nov; `PriceSearch.compare`, the default with `--plan`). For each drink
 the command prices every approved store and keeps the cheapest usable pack per unit as the primary and the next
-best as the alternate. Usable: a pack the drink's slots can use at one fill (`planner.pack_usable`; extras go to the
-closet at cost), not out of stock, from a store whose cutoff for the next stocking hasn't passed (`next_visit`,
+best as the alternate row: a second store's price only, which the planner never sends as a line's alternate, since
+the bridge refuses the same drink there (`alternate_same_as_primary`, #270). Usable: a pack the drink's slots can
+use at one fill (`planner.pack_usable`; extras go to the closet at cost), not out of stock, from a store whose cutoff for the next stocking hasn't passed (`next_visit`,
 `past_cutoff`, the fill's rule), and passing every check below. A store with a fresh row is compared from the table
 without a search; a store past its cutoff isn't searched. `--max-age HOURS` re-prices rows checked longer ago than
 that, though fresh by the 7-day rule. `--plan ours` adds the drinks in our slots now (`current_drinks`), and

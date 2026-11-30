@@ -199,7 +199,9 @@ class SimBridge:
                         problems.append({"line": i, "error_type": "unacknowledged_product_change"})
                     if not differs and choice.get("change_product"):
                         problems.append({"line": i, "error_type": "unexpected_product_change"})
-            if line.get("alternate") and line.get("primary") and line["alternate"] == line["primary"]:
+            # The same product (SKU), even at another store or in another pack (#270).
+            alternate, primary = line.get("alternate"), line.get("primary")
+            if alternate and primary and alternate.get("sku") == primary.get("sku"):
                 problems.append({"line": i, "error_type": "alternate_same_as_primary"})
         return problems
 
