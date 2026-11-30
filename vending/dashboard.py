@@ -85,7 +85,7 @@ from psycopg.types.json import set_json_loads
 from vending import (capacity, db, leaderboards, machine_art, midweek_wake, money_panel, plan_rounds, report_card,
                      settings, slot_counts, tracking, visits)
 from vending import agent_runs, agent_schedule, dev_spend, key_dates, ledger, price_schedule, pricing_panel, tracking_daily
-from vending import plan_history, price_check_panel
+from vending import plan_history, price_check_panel, snapshot_reads
 from vending import forecast_panel  # forecast vs actual, beside the report card
 from vending import stock as stock_mod
 from vending import planner
@@ -754,7 +754,9 @@ def snapshot(conn: psycopg.Connection, now: datetime | None = None, public: bool
         conn.execute("set transaction isolation level repeatable read, read only")
         # Event timestamps come from Postgres. Use its clock for the same transaction's cutoff.
         now = now or conn.execute("select transaction_timestamp()").fetchone()[0]
-        snap, assignment_at = _snapshot(conn, now, public, syncs)
+        # The transaction's rows can't change, so panels share the reads they repeat (#250).
+        with snapshot_reads.sharing(conn):
+            snap, assignment_at = _snapshot(conn, now, public, syncs)
     snap["syncs"] = syncs
     hide_errors(snap, public=public)
     only_ours(snap, assignment_at)

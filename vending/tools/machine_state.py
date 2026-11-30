@@ -83,7 +83,7 @@ from fractions import Fraction
 import psycopg
 from pydantic import BaseModel
 
-from vending import config, counters, demand, slot_counts, stock, wildcard_trial
+from vending import config, counters, demand, slot_counts, snapshot_reads, stock, wildcard_trial
 from vending.class_days import eastern_date, is_class_day
 from vending.planner import AGREED_CEILING_CENTS
 from vending.slots import DEVICE_ID, SlotsNotRecorded, our_slots, ours_since
@@ -658,9 +658,10 @@ def _sold_since_load(counts: dict[str, stock.SlotCount], now: datetime,
 
 
 def _poll(conn: psycopg.Connection, where: str, *params) -> tuple[str, datetime] | None:
-    return conn.execute(
-        f"select session_id, started_at from polls where device_id = %s and crc_ok and {where}"
-        " order by started_at desc limit 1", (DEVICE_ID, *params)).fetchone()
+    found = snapshot_reads.rows(
+        conn, f"select session_id, started_at from polls where device_id = %s and crc_ok and {where}"
+              " order by started_at desc limit 1", (DEVICE_ID, *params))
+    return found[0] if found else None
 
 
 def _first_poll(conn: psycopg.Connection) -> tuple[str, datetime] | None:
@@ -672,12 +673,13 @@ def _first_poll(conn: psycopg.Connection) -> tuple[str, datetime] | None:
 def _readings(conn: psycopg.Connection, start: datetime, end: datetime,
               slots: tuple[str, ...]) -> list[tuple[str, datetime, int]]:
     """Every good poll's lifetime units for `slots` from the poll before `start` to `end`, inclusive."""
-    return conn.execute(
+    return snapshot_reads.rows(
+        conn,
         "select s.selection, p.started_at, s.lifetime_units from poll_selections s join polls p using (session_id)"
         " where p.device_id = %s and p.crc_ok and s.selection = any(%s) and p.started_at <= %s"
         " and p.started_at >= coalesce((select max(started_at) from polls"
         "   where device_id = %s and crc_ok and started_at < %s), %s)",
-        (DEVICE_ID, list(slots), end, DEVICE_ID, start, start)).fetchall()
+        (DEVICE_ID, list(slots), end, DEVICE_ID, start, start))
 
 
 def price_history(conn: psycopg.Connection, until: datetime,
@@ -715,7 +717,8 @@ def _counter_readings(conn: psycopg.Connection, slots: tuple[str, ...],
     misread and restart the replay sees. Takings of 0 with units above 0 is a blank money field the parser stored
     as 0 (PR #256 review, item 2): None, so it proves nothing."""
     out: dict[str, list[tuple[datetime, int | None, int | None]]] = {}
-    for selection, at, units, cents in conn.execute(
+    for selection, at, units, cents in snapshot_reads.rows(
+            conn,
             "select s.selection, p.started_at, s.lifetime_units, s.lifetime_sales_cents from poll_selections s"
             " join polls p using (session_id) where p.device_id = %s and p.crc_ok and s.selection = any(%s)"
             " and p.started_at <= %s order by p.started_at", (DEVICE_ID, list(slots), until)):
@@ -756,7 +759,7 @@ def _seen_counts(conn: psycopg.Connection, slots: tuple[str, ...],
 
 
 def _counters(conn: psycopg.Connection, session_id: str, slots: tuple[str, ...]) -> Counters:
-    rows = conn.execute(
-        "select selection, price_cents, lifetime_units from poll_selections"
-        " where session_id = %s and selection = any(%s)", (session_id, list(slots)))
+    rows = snapshot_reads.rows(
+        conn, "select selection, price_cents, lifetime_units from poll_selections"
+              " where session_id = %s and selection = any(%s)", (session_id, list(slots)))
     return {selection: (price, units) for selection, price, units in rows}
