@@ -2320,7 +2320,9 @@ def _cabinet_html(snap: dict, items: list[dict] | None = None) -> str:
     scrim = '<a class="vm-scrim" href="?#vm" data-close tabindex="-1" aria-hidden="true"></a>'
     return (f'<section id="vm" class="vm" data-view="now">{machine_art.selection_css(shown)}'
             f'<h2 id="vm-title" tabindex="-1">In the machine <span class="hint">our {len(shown)} selections &middot; tap one to see it close up'
-            f'</span>{when}{seg}</h2>{lede}'
+            f'</span>{when}{seg}</h2>'
+            '<noscript><label class="vm-static"><input type="checkbox"> Show next restock</label></noscript>'
+            f'{lede}'
             f'<div class="ops"><div class="ops-front">{front}{legend}</div>'
             f'<div class="ops-side">{home}{panel}</div></div>{scrim}</section>')
 
@@ -3162,7 +3164,7 @@ a.pill { text-decoration:none }
 .seg button { font:inherit; font-size:12px; font-weight:600; border:0; background:var(--surface); color:var(--muted);
   padding:4px 12px; cursor:pointer }
 .seg button[aria-pressed="true"] { background:var(--accent); color:var(--surface) }
-.vm[data-view="now"] .v-next, .vm[data-view="next"] .v-now { display:none !important }
+.vm[data-view="now"]:not(:has(.vm-static input:checked)) .v-next, .vm:has(.vm-static input:checked) .v-now, .vm[data-view="next"] .v-now { display:none !important }
 /* In the machine, one screen: the front on the left; on the right Needs attention and the plan's changes,
    or the picked selection close up. On a phone the front comes first and the close-up is a sheet. */
 .vm > h2 { margin-bottom:6px } .vm > h2 .vm-when { margin-left:auto; font-size:12px; font-weight:600; color:var(--muted) }
