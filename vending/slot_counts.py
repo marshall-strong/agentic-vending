@@ -172,6 +172,11 @@ def latest(conn: psycopg.Connection, device_id: str = DEVICE_ID,
     `sold_since` is None, and `on_hand` is the counted units, when no poll has come in
     since the count, or the poll tables aren't there. Sales between the count and the
     first poll after it can't be seen, so on hand is an estimate, never below 0.
+
+    More units sold since a count than it found means the count no longer holds: the slot was
+    restocked since (a counted-empty slot that sells was refilled), or the count missed cans it
+    couldn't see. Then `outdated` is True and `on_hand` is None (unknown), never 0: a selling slot
+    is not empty.
     """
     assigned = list(our_slots(conn))
     rows = conn.execute(
@@ -185,10 +190,11 @@ def latest(conn: psycopg.Connection, device_id: str = DEVICE_ID,
     out: dict[str, dict] = {}
     for selection, count_id, counted_at, source, product, units, exact, price, note in rows:
         sold = None if counters is None else _sold_since(counters.get(selection, []), counted_at)
-        on_hand = None if units is None else (units if sold is None else max(0, units - sold))
+        outdated = units is not None and sold is not None and sold > units
+        on_hand = None if units is None or outdated else (units if sold is None else units - sold)
         out[selection] = {"count_id": count_id, "counted_at": counted_at, "source": source, "product": product,
                           "units_counted": units, "exact": exact, "price_on_tag": price, "note": note,
-                          "sold_since": sold, "on_hand": on_hand}
+                          "sold_since": sold, "on_hand": on_hand, "outdated": outdated}
     return out
 
 

@@ -97,11 +97,23 @@ def test_missing_poll_tables_keep_the_count(conn):
     assert (seen["product"], seen["sold_since"], seen["on_hand"]) == ("Premier Protein", None, 4)
 
 
-def test_more_sales_than_counted_never_goes_negative(conn):
-    store_poll(conn, "b", "2026-11-09T17:00:00+00:00", {"25": (400, 100)})
-    store_poll(conn, "c", "2026-11-12T15:00:00+00:00", {"25": (400, 110)})
+def test_more_sales_than_counted_means_the_count_no_longer_holds(conn):
+    # 4 counted, 10 sold since: restocked since, or cans the photo missed. Unknown, never 0.
+    store_poll(conn, "b", "2026-11-09T17:00:00+00:00", {"25": (400, 100), "26": (400, 50)})
+    store_poll(conn, "c", "2026-11-12T15:00:00+00:00", {"25": (400, 110), "26": (400, 54)})
     slot_counts.record(conn, parse(count()), "kevin")
-    assert slot_counts.latest(conn)["25"]["on_hand"] == 0
+    seen = slot_counts.latest(conn)
+    assert (seen["25"]["sold_since"], seen["25"]["on_hand"], seen["25"]["outdated"]) == (10, None, True)
+    # Counted empty, then 4 sold: it was refilled, so it isn't empty now.
+    assert (seen["26"]["units_counted"], seen["26"]["on_hand"], seen["26"]["outdated"]) == (0, None, True)
+
+
+def test_selling_exactly_what_was_counted_leaves_it_empty(conn):
+    store_poll(conn, "b", "2026-11-09T17:00:00+00:00", {"25": (400, 100)})
+    store_poll(conn, "c", "2026-11-12T15:00:00+00:00", {"25": (400, 104)})
+    slot_counts.record(conn, parse(count()), "kevin")
+    seen = slot_counts.latest(conn)["25"]
+    assert (seen["on_hand"], seen["outdated"]) == (0, False)
 
 
 def test_a_count_for_another_device_or_with_a_bad_note_is_refused():
