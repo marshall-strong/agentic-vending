@@ -805,6 +805,24 @@ def test_a_photo_count_fills_in_what_receipts_dont_know(conn, page_conn):
     assert "~3" in page and "Premier Protein &lt;shake&gt;" in page and "<shake>" not in page
 
 
+def test_a_slot_counted_empty_that_has_sold_since_is_not_drawn_empty(conn, page_conn):
+    # Live on 3 Dec: 18 was counted empty on 14 Nov, then sold 4 after the day-one fill with no receipt
+    # yet. It was refilled, so the machine shows it as unknown, never "Empty" with 0.
+    from tests.conftest import store_poll
+    from vending import slot_counts
+    store_poll(conn, "a", "2026-11-14T16:00:00+00:00", {"25": (500, 100)})
+    store_poll(conn, "b", "2026-12-03T17:00:00+00:00", {"25": (500, 104)})
+    slot_counts.record(conn, slot_counts.parse({
+        "count_id": "p1", "counted_at": "2026-11-14T10:43:00-05:00", "source": "photo", "device_id": "vmc1",
+        "selections": [{"selection": "25", "product": None, "units": 0, "price_on_tag": "5.00"}]}), "kevin")
+    snap = dashboard.snapshot(page_conn)
+    now = dashboard.machine_view(snap)["25"]["now"]
+    assert (now["product"], now["units"], now["source"]) == (None, None, None)
+    page = dashboard.render(snap)
+    cell = page[page.index('data-sel="25"'):][:1500]
+    assert "Empty" not in cell and "EMPTY" not in cell
+
+
 def test_the_plan_agrees_with_the_machine_about_a_counted_slot(conn, page_conn, open_ledger):
     from vending import slot_counts
     slot_counts.record(conn, slot_counts.parse({

@@ -261,6 +261,14 @@ def test_build_a_count_seen_empty_is_zero_not_unknown():
     assert s.counted_on_hand == 0 and s.counted_product is None and s.counted_at is not None
 
 
+def test_build_a_count_more_sales_have_outrun_is_no_count():
+    # Counted empty, then it sold: refilled since. The agent gets no count for it, never "empty".
+    outrun = seen(slot="18", product=None, on_hand=None)
+    outrun["18"].update(units_counted=0, sold_since=4, outdated=True)
+    s = by_slot(build(NOW, {"18": (500, 10)}, None, {}, seen=outrun, now=NOW))["18"]
+    assert (s.counted_at, s.counted_on_hand, s.counted_product) == (None, None, None)
+
+
 def test_build_receipts_newer_than_the_count_win():
     after = count(slot="47", since=NOW - timedelta(days=1))           # loaded after the count
     s = by_slot(build(NOW, {"47": (350, 10)}, None, {}, counts={"47": after}, seen=seen(), now=NOW))["47"]

@@ -2097,6 +2097,10 @@ def machine_view(snap: dict) -> dict:
                "price": (prices.get(slot) or {}).get("price"), "source": "receipt" if h else None,
                "counted_at": None}
         c = counted.get(slot)
+        # A count that more sales since have outrun (`slot_counts.latest`: restocked since, or cans it
+        # missed) says nothing about now: the slot shows as unknown, not as what the count found.
+        if c is not None and c.get("outdated"):
+            c = None
         # A person's count fills in what receipts don't know, and replaces them when it is newer
         # than the slot's latest receipt movement (a same-product refill after the count wins).
         moved = h.get("last_moved") or h.get("since")
