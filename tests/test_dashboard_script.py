@@ -156,12 +156,13 @@ def _main_html() -> str:
     return f"<main>{dashboard._cabinet_html(snap, [])}</main>"
 
 
-def run_script(tmp_path, checks: str, width: int = 1280, hash: str = "") -> None:
+def run_script(tmp_path, checks: str, width: int = 1280, hash: str = "", page: str | None = None) -> None:
     node = shutil.which("node")
     if not node:
         pytest.skip("node is not installed")
     script = dashboard.SCRIPT % (30, 0, dashboard.LIVE_STORAGE, visits.REFRESH_HEADER)    # the live page, not the demo
-    prelude = (f"const PAGE = {json.dumps(_main_html())};\nconst WIDTH = {int(width)};\n"
+    page = _main_html() if page is None else page
+    prelude = (f"const PAGE = {json.dumps(page)};\nconst WIDTH = {int(width)};\n"
                f"const HASH = {json.dumps(hash)};\n")
     path = tmp_path / "page.js"
     path.write_text(prelude + _DOM + script + "\n(async () => {\n" + checks + "\n})().catch(e => "
@@ -358,3 +359,31 @@ def test_an_outage_puts_the_banner_on_a_page_without_one(tmp_path):
              "the sync line is the banner's first line");
       RESP = null;
     ''')
+
+
+def _folds(**drawn_open: bool) -> str:
+    """A page of real section folds (`_fold_section`), each drawn open or closed as given."""
+    return "<main>" + "".join(dashboard._fold_section(k, f"sec-{k}", k.title(), "", f"<p>{k}</p>", open_default=o)
+                              for k, o in drawn_open.items()) + "</main>"
+
+
+def test_a_refresh_keeps_the_viewers_folds_but_opens_one_that_has_a_new_problem(tmp_path):
+    """The refresh keeps each fold as the viewer left it, except when the page newly draws a fold open
+    (a problem appeared in it, as Pricing and Price checks do): then it shows, even if it was closed."""
+    later = _folds(quiet=False, newly=True, still=True, mine=False)
+    run_script(tmp_path, f'''
+      const LATER = {json.dumps(later)};
+      const fold = k => document.querySelector('details[data-key="sec-' + k + '"]');
+      fold("still").open = false;                         // the viewer closes a fold drawn open
+      fold("mine").open = true;                           // and opens one drawn closed
+      RESP = () => Promise.resolve({{ok: true, redirected: false, text: () => Promise.resolve(LATER)}});
+      await refresh();
+      assert(!fold("quiet").open, "a quiet fold stays closed");
+      assert(fold("newly").open, "a fold the page now draws open shows its new problem");
+      assert(!fold("still").open, "a fold the viewer closed stays closed while the page keeps drawing it open");
+      assert(fold("mine").open, "a fold the viewer opened stays open");
+      fold("newly").open = false;                         // seen: the viewer closes it
+      await refresh();
+      assert(!fold("newly").open, "once seen and closed, it stays closed on the next refresh");
+      RESP = null;
+    ''', page=_folds(quiet=False, newly=False, still=True, mine=False))
