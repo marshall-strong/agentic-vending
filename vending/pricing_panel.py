@@ -507,9 +507,13 @@ def summary_meta(panel: dict, ours: dict) -> tuple[str, bool]:
         return '<span class="hint">no prices yet</span>', False
     illegal = sum(1 for r in rows if r["legal"] is False or (r["next"] and r["next"]["legal"] is False))
     changes = sum(1 for r in rows if r["next"] is not None)
+    unknown = sum(1 for r in rows if (r["price"] is not None and r["legal"] is None)
+                  or (r["next"] and r["next"].get("legal") is None))
     bits = []
     if illegal:
         bits.append(f'<span class="pill bad">{illegal} not legal</span>')
+    elif unknown:
+        bits.append(f'<span class="pill muted">{unknown} not checked</span>')
     else:
         bits.append('<span class="pill ok">all legal</span>')
     info = [f'{len(rows)} slots']

@@ -3821,10 +3821,12 @@ def _more_dir_html(snap: dict, charts: dict[str, str]) -> str:
             f'<span class="sub">Runs, tool calls, orders, incidents, reconciliation &amp; history</span></div>'
             f'<div class="dir-links">{chips}</div></div>')
     if prod:
-        closet = snap["stock"]["data"]["closet"] if snap.get("stock", {}).get("ok") else []
+        stock_ok = bool(snap.get("stock", {}).get("ok"))
+        closet = (snap["stock"]["data"].get("closet") or []) if stock_ok else []
         total = sum(c["units"] for c in closet)
-        stock_line = (f'{_plural(total, "unit")} of {_plural(len(closet), "product")} in back stock'
-                      if closet else "Back stock empty by the receipts")
+        stock_line = (f'{_plural(total, "unit")} of {_plural(len(closet), "product")} in back stock' if closet
+                      else "Back stock empty by the receipts" if stock_ok
+                      else "Back stock couldn't be read")
         extra_links = [f'<a href="{_e(prod)}">Catalog, sourcing &amp; back stock</a>']
         if "money" in charts:
             extra_links.append(f'<a href="{_e(charts["money"])}">Money chart</a>')
