@@ -1923,7 +1923,7 @@ def test_a_failed_run_shows_the_banner_without_its_error_text(conn, page_conn, o
     snap = dashboard.snapshot(page_conn, MONDAY)
     [alert] = snap["alerts"]
     assert alert["kind"] == "run_failed"
-    assert alert["text"] == f"Run #{run} failed. See Runs below."
+    assert alert["text"] == f"Run #{run} failed. See Runs on the Activity & audit page."
     page = dashboard.render(snap)
     assert SECRET not in page and SECRET not in dashboard.to_json(snap)
     assert "Agent run failed" in page
@@ -1992,7 +1992,7 @@ def test_a_retry_still_running_keeps_the_last_failure_banner(conn, page_conn, op
                  (MONDAY - timedelta(hours=1), retry))
     snap = dashboard.snapshot(page_conn, MONDAY)
     [alert] = [a for a in snap["alerts"] if a["kind"] == "run_failed"]
-    assert alert["text"] == f"Run #{failed} failed. See Runs below."
+    assert alert["text"] == f"Run #{failed} failed. See Runs on the Activity & audit page."
     # The retry finishing successfully clears it.
     agent_runs.finish(conn, retry, "submitted")
     assert not [a for a in dashboard.snapshot(page_conn, MONDAY)["alerts"] if a["kind"] == "run_failed"]

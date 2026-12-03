@@ -1405,7 +1405,7 @@ def attention(snap: dict) -> list[dict]:
     if calls["ok"] and (calls["data"]["refused"] or calls["data"]["failed"]):
         parts = [f"{n} {what}" for what, n in (("refused", calls["data"]["refused"]),
                                                 ("failed", calls["data"]["failed"])) if n]
-        add("warn", f"Tool calls in the last 24 hours: {' and '.join(parts)}. See Tool calls below.")
+        add("warn", f"Tool calls in the last 24 hours: {' and '.join(parts)}. See Tool calls on the Activity & audit page.")
 
     ours = snap.get("ours") or {"ok": True}
     if not ours["ok"]:
@@ -1608,7 +1608,7 @@ def _run_alert(run: dict, status: dict) -> tuple[str, datetime, str]:
     (`config`), not as it was when the run ended — a halt the team has since turned off says so."""
     at = run.get("finished_at") or run["started_at"]
     if run["status"] == "failed":
-        return "run_failed", at, f"Run #{run['id']} failed. See Runs below."
+        return "run_failed", at, f"Run #{run['id']} failed. See Runs on the Activity & audit page."
     switch = "The halt switch is on." if status.get("halted") else "The halt switch is off now."
     return "run_halted", at, f"Run #{run['id']} ended halted. {switch}"
 
