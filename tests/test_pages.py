@@ -84,6 +84,16 @@ def site(schema_url, reader, monkeypatch):
     server.server_close()
 
 
+def _page(site, path):
+    """`_get`, but `/dashboard` is read with its Activity & audit page (#276): runs, tool calls and
+    requests moved there, so a check that something is shown, or never shown, covers both pages."""
+    if path != "/dashboard":
+        return _get(site, path)
+    status, headers, page = _get(site, "/dashboard")
+    other, _, activity = _get(site, "/dashboard/activity")
+    return (status if status != 200 else other), headers, page + activity
+
+
 def _get(server, path):
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{server.server_address[1]}{path}", timeout=20) as reply:
@@ -238,9 +248,9 @@ def test_public_dashboard_omits_retired_selection_text(site, conn, source):
                    **{key: f"RETIRED-{key} slot 15" for key in ("directive", "decision_note", "notes")}}
         agent_runs.step(conn, run, 1, "tool_result", json.dumps(payload), tool="get_purchase_requests")
         markers = ("RETIRED-ROW", "RETIRED-directive", "RETIRED-decision_note", "RETIRED-notes", "81.93")
-    status, _, page = _get(site, "/dashboard")
+    status, _, page = _page(site, "/dashboard")
     assert status == 200 and "OWNED-CONTROL" in page
-    _, _, body = _get(site, "/dashboard/state.json")
+    _, _, body = _page(site, "/dashboard/state.json")
     assert "OWNED-CONTROL" in body
     attrs = re.findall(r'(?:aria-label|title)="([^"]*)"', page)
     assert any("2.56" in attr for attr in attrs)
@@ -272,7 +282,7 @@ def test_public_dashboard_keeps_submit_confirmation_without_later_error(site, sc
     agent_runs.finish(conn, run, "submitted", detail=detail, request_id="test-123")
 
     for path in ("/dashboard", "/dashboard/state.json", f"/db?schema={schema}&table=agent_runs"):
-        status, _, body = _get(site, path)
+        status, _, body = _page(site, path)
         assert status == 200 and confirmation in body, path
         assert "db-private.example.test" not in body and "OperationalError" not in body, path
         assert "afterwards" not in body, path
@@ -299,7 +309,7 @@ def test_failures_keep_their_error_text_to_themselves(site, schema_url, conn):
     agent_runs.step(conn, run, 1, "tool_result", "SUCCESSFUL-STEP-MARKER", tool="get_catalog")
     agent_runs.finish(conn, run, "failed", detail=SECRET)
 
-    pages_seen = [_get(site, path)[2] for path in (
+    pages_seen = [_page(site, path)[2] for path in (
         "/dashboard", "/dashboard/state.json", f"/db?schema={schema}&table=action_log",
         f"/db?schema={schema}&table=agent_runs")]
     for body in pages_seen:
@@ -331,7 +341,7 @@ def test_a_failed_step_of_any_kind_keeps_its_error_text_off_every_public_page(si
     agent_runs.step(conn, run, 1, "tool_result", "SUCCESSFUL-STEP-MARKER", tool="get_catalog")
     agent_runs.finish(conn, run, "skipped", detail="nothing to buy")
 
-    page, body, explorer = (_get(site, path)[2] for path in (
+    page, body, explorer = (_page(site, path)[2] for path in (
         "/dashboard", "/dashboard/state.json", f"/db?schema={schema}&table=agent_steps"))
     for text in (page, body, explorer):
         assert STEP_HOST not in text and "Sw0rdf1sh" not in text and "postgresql://" not in text
@@ -736,8 +746,9 @@ def redraw_with_receipts(conn, monkeypatch):
 
 
 def _dashboard_bodies(site, served):
-    yield tuple(get(served + path)[2] for path in ("/", "/state.json"))
-    yield tuple(_get(site, path)[2] for path in ("/dashboard", "/dashboard/state.json"))
+    # Each dashboard is read with its Activity & audit page (#276), where runs and tool calls moved.
+    yield get(served + "/")[2] + get(served + "/activity")[2], get(served + "/state.json")[2]
+    yield _page(site, "/dashboard")[2], _get(site, "/dashboard/state.json")[2]
 
 
 def _stale_wildcard_refusal(conn, retired, owned):
