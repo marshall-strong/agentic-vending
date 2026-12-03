@@ -3121,6 +3121,23 @@ section { background:var(--surface); border:1px solid var(--line); border-radius
 section > h2 { margin-bottom:8px; display:flex; align-items:baseline; gap:8px; flex-wrap:wrap }
 section > h2 .hint { font-weight:400; font-size:12px; color:var(--muted) }
 section > p.charts { margin:0 0 10px; font-size:13px }
+/* Folded sections: closed until opened, the heading is the summary (`_fold`). */
+section:has(> details.fold:not([open])) { padding:9px 16px; margin:8px 0 }
+details.fold > summary { display:flex; align-items:baseline; flex-wrap:wrap; gap:2px 10px; cursor:pointer; list-style:none;
+  border-radius:6px; margin:-4px -8px; padding:4px 8px }
+details.fold > summary::-webkit-details-marker { display:none }
+details.fold > summary::before { content:"\\25B8"; flex:none; color:var(--muted); font-size:12px; width:10px }
+details.fold[open] > summary::before { content:"\\25BE" }
+details.fold > summary:hover { background:var(--sunk) }
+details.fold > summary:focus-visible { outline:2px solid var(--accent); outline-offset:0 }
+details.fold > summary > h2 { display:flex; align-items:baseline; gap:8px; flex-wrap:wrap; margin:0 }
+details.fold > summary > h2 .hint { font-weight:400; font-size:12px; color:var(--muted) }
+details.fold[open] > summary { margin-bottom:6px }
+details.fold > p.charts { margin:0 0 10px; font-size:13px }
+.fold-next { font-size:12.5px; color:var(--muted); overflow-wrap:anywhere } .fold-next b { color:var(--ink) }
+h2.folds-head { margin:22px 2px 4px; font-size:13px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em }
+h2.folds-head .hint { text-transform:none; letter-spacing:0; font-weight:400 }
+@media (max-width:640px) { details.fold:not([open]) > summary > h2 .hint { display:none } }
 header.top a.chartlink { font-weight:600; font-size:14px; padding:4px 14px; border-radius:999px; text-decoration:none;
   border:1px solid var(--accent); color:var(--accent) }
 header.top a.chartlink:hover, header.top a.chartlink:focus-visible { background:var(--accent); color:var(--surface) }
@@ -3487,6 +3504,29 @@ SCRIPT = """(function () {
     return false;
   }
   window.addEventListener('hashchange', fromHash);
+  // Folded sections (`_fold`): each viewer's open ones are remembered, and a link to a folded section,
+  // or to anything inside one, opens it before the browser scrolls there.
+  function reveal(id) {
+    var el = id && document.getElementById(id);
+    var own = el && el.querySelector(':scope > details.fold');
+    if (own) own.open = true;
+    for (; el; el = el.parentElement) if (el.tagName === 'DETAILS' && el.classList.contains('fold')) el.open = true;
+  }
+  Array.prototype.forEach.call(document.querySelectorAll('details.fold[data-key]'), function (d) {
+    var v = null;
+    try { v = localStorage.getItem(PFX + d.getAttribute('data-key')); } catch (err) {}
+    if (v === '1') d.open = true;
+  });
+  document.addEventListener('toggle', function (e) {
+    var d = e.target;
+    if (d.classList && d.classList.contains('fold')) save(PFX + d.getAttribute('data-key'), d.open ? '1' : '0');
+  }, true);
+  document.addEventListener('click', function (e) {
+    var a = e.target.closest && e.target.closest('a[href^="#"]');
+    if (a) { try { reveal(decodeURIComponent(a.getAttribute('href').slice(1))); } catch (err) {} }
+  });
+  window.addEventListener('hashchange', function () { reveal(location.hash.slice(1)); });
+  try { reveal(decodeURIComponent(location.hash.slice(1))); } catch (err) {}
   function refresh() {
     if (document.hidden) return;
     // The header tells the visit counter this is a refresh, not someone opening the page.
@@ -3581,6 +3621,33 @@ def pickable(snap: dict, picked: str | None) -> str | None:
     return picked if face and picked in our_selections(snap) else None
 
 
+# A section's own <h2> becomes the summary of a <details> that is closed until a viewer opens it. The
+# section's tag and id stay as they are, so links and #anchors to it still land on it; the page's script
+# remembers each one's state per viewer under its data-key, and opens a folded section a link points into.
+_SECTION = re.compile(r'(<section id="([\w-]+)"[^>]*>)(<h2[^>]*>.*?</h2>)(.*)(</section>)', re.S)
+
+
+def _fold(section_html: str, teaser: str = "") -> str:
+    """The section, folded: closed by default, its heading (and a one-line `teaser`) the summary."""
+    m = _SECTION.fullmatch(section_html or "")
+    if not m:
+        return section_html or ""
+    tag, key, h2, rest, end = m.groups()
+    return (f'{tag}<details class="fold" data-key="fold-{key}"><summary>{h2}{teaser}</summary>'
+            f'{rest}</details>{end}')
+
+
+def _next_date(panel: dict | None) -> str:
+    """Key dates, folded, still say the next one: its date and what it is."""
+    if not panel or not panel.get("ok"):
+        return ""
+    rows = [r for r in panel["data"]["rows"] if not r["passed"]]
+    if not rows:
+        return '<span class="fold-next">All dates have passed</span>'
+    r = rows[0]
+    return f'<span class="fold-next">Next: <b>{_e(r["when"])}</b> {_e(r["what"])}</span>'
+
+
 def render(snap: dict, refresh: int = REFRESH_SECONDS, json_href: str = "state.json",
            nav: tuple[tuple[str, str], ...] = (), demo: bool = False,
            charts: dict[str, str] | None = None, picked: str | None = None) -> str:
@@ -3640,26 +3707,26 @@ def render(snap: dict, refresh: int = REFRESH_SECONDS, json_href: str = "state.j
     tracking = (f'<section id="tracking"><h2>Tracking check <span class="hint">our books, checked by the bridge'
                 f' &middot; newest first</span></h2>{tracking_daily.panel_html(snap["tracking"])}</section>'
                 if "tracking" in snap else "")
-    body = (head + _status_bar(snap, items, charts) + key_dates.html(snap.get("key_dates"))
-            + _cabinet_html(snap, items) + pricing + price_checks + money
-            + _development_html(snap.get("development_spend"), charts.get("spend")) + tracking
-            + _plan_section(snap) + history
-            + report + forecast + incidents
-            + '<div class="grid2">'
-            + f'<section id="runs"><h2>Runs <span class="hint">newest first &middot; chips are what each plan '
-              f'changed</span></h2>{_runs_html(snap["runs"], now, charts.get("run"))}</section>'
-            + f'<section id="calls"><h2>Tool calls <span class="hint">last {ACTIVITY_ROWS}</span></h2>'
-              f'{_activity_html(snap["activity"], snap["recent_calls"])}</section>'
-            + "</div>"
-            + '<div class="grid2">'
-            + f'<section id="requests"><h2>Requests</h2>'
-              f'{_requests_html(snap["purchase_requests"], snap["catalog_requests"], now)}</section>'
-            + f'<section id="closet"><h2>Back stock <span class="hint">the closet, from receipts</span></h2>'
+    runs = (f'<section id="runs"><h2>Runs <span class="hint">newest first &middot; chips are what each plan '
+            f'changed</span></h2>{_runs_html(snap["runs"], now, charts.get("run"))}</section>')
+    calls = (f'<section id="calls"><h2>Tool calls <span class="hint">last {ACTIVITY_ROWS}</span></h2>'
+             f'{_activity_html(snap["activity"], snap["recent_calls"])}</section>')
+    requests = (f'<section id="requests"><h2>Requests</h2>'
+                f'{_requests_html(snap["purchase_requests"], snap["catalog_requests"], now)}</section>')
+    closet = (f'<section id="closet"><h2>Back stock <span class="hint">the closet, from receipts</span></h2>'
               + (f'<p class="charts"><a href="{_e(charts["products"])}">Every product we can order</a>, with our '
                  'sourcing and this back stock</p>' if "products" in charts else "")
-              + f'{_closet_html(snap["stock"])}</section>'
-            + "</div>"
-            + boards
+              + f'{_closet_html(snap["stock"])}</section>')
+    # What the team checks most comes first and stays open: the machine with Needs attention, Money, the
+    # report card and the plan. The long, rarely needed panels follow, each closed until a viewer opens it.
+    folded = "".join(_fold(part) for part in (pricing, price_checks, history, forecast, runs, calls, requests,
+                                              closet, boards))
+    body = (head + _status_bar(snap, items, charts) + _fold(key_dates.html(snap.get("key_dates")),
+                                                            _next_date(snap.get("key_dates")))
+            + _cabinet_html(snap, items) + money + report + _plan_section(snap)
+            + _development_html(snap.get("development_spend"), charts.get("spend")) + tracking + incidents
+            + (f'<h2 class="folds-head">More detail <span class="hint">closed until you open one &middot; '
+               f'the page remembers which</span></h2>{folded}' if folded else "")
             + ('<footer>Made-up data from a fixed snapshot, shown with the live page\'s own code. Nothing here is '
                f'read from our database. The live page is <a href="{DEMO_LIVE_HREF}">{DEMO_LIVE_HREF}</a>.</footer>'
                if demo else

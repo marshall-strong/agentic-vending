@@ -1664,6 +1664,7 @@ def test_the_page_says_next_restock_for_what_the_plan_does_and_friday_only_for_t
     assert "<dt>Next restock</dt>" in page and "pulled at the next restock" in page
     # "Friday" is left only where it is the day: the cutoff and the order deadline, and the requests' visit type.
     machine = page[page.index('<section id="vm"'):page.index('<section id="money"')]
+    assert machine.startswith('<section id="vm"') and '<section id="pricing"' not in machine
     assert "Friday" not in re.sub(r"<[^>]+>", " ", machine).replace("free Friday visit", "")
     assert "Friday" not in dashboard._status_bar(snap)
 
@@ -1832,11 +1833,17 @@ def test_the_pricing_leaderboards_and_charts_sit_inside_the_layout(conn, page_co
     snap = dashboard.snapshot(page_conn, MONDAY)
     page = dashboard.render(snap, charts={"money": "/dashboard/money", "pnl": "/dashboard/pnl",
                                           "spend": "/dashboard/spend"})
-    # Status bar, the machine, then Pricing right after it, then Money; leaderboards after Back stock.
-    order = [page.index(anchor) for anchor in ('<nav class="strip"', '<section id="vm"', '<section id="pricing"',
-                                               '<section id="money"', '<section id="plan"', '<section id="closet"',
-                                               '<section id="leaderboards"', "<footer>")]
+    # Status bar, the machine, Money, the report card and the plan, open; then the long panels, each folded.
+    order = [page.index(anchor) for anchor in ('<nav class="strip"', '<section id="vm"', '<section id="money"',
+                                               '<section id="report-card"', '<section id="plan"',
+                                               '<h2 class="folds-head">', '<section id="pricing"',
+                                               '<section id="closet"', '<section id="leaderboards"', "<footer>")]
     assert order == sorted(order)
+    for key in ("pricing", "price-checks", "plan-history", "forecast", "runs", "calls", "requests", "closet",
+                "leaderboards"):
+        assert f'<section id="{key}"><details class="fold" data-key="fold-{key}"><summary><h2>' in page
+    for key in ("vm", "money", "report-card", "plan"):
+        assert f'data-key="fold-{key}"' not in page
     head = page.split("</header>")[0]
     assert '<a class="chartlink" href="/dashboard/money">Money chart</a>' in head
     assert ('<p class="charts">Charts: <a href="/dashboard/money">Money by day</a> &middot; '
