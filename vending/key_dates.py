@@ -442,11 +442,7 @@ def panel(conn: psycopg.Connection, now: datetime, opening: datetime | None, our
     return {"ok": True, "data": build(now, facts, catalog_counts, lock)}
 
 
-def html(panel_: dict | None) -> str:
-    """The section, or nothing for a snapshot made before the panel existed."""
-    if not panel_ or not panel_.get("ok"):
-        return ""
-    data = panel_["data"]
+def _rows_html(data: dict) -> str:
     items = []
     for row in data["rows"]:
         checks = "".join(
@@ -461,11 +457,62 @@ def html(panel_: dict | None) -> str:
             f'<span class="kd-when"><b>{escape(row["when"])}</b>{flag}{sub}</span>'
             f'<span class="kd-what">{escape(row["what"])}</span>'
             + (f'<ul class="kd-checks">{checks}</ul>' if checks else "") + "</li>")
+    return f'<ol class="kd-list">{"".join(items)}</ol>'
+
+
+def html(panel_: dict | None) -> str:
+    """The section, or nothing for a snapshot made before the panel existed."""
+    if not panel_ or not panel_.get("ok"):
+        return ""
+    data = panel_["data"]
     hint = ("Eastern &middot; after the start: the next restock and the next tax Saturday" if data["after_start"]
             else "Eastern &middot; from David's answers (17 Nov) and email (20 Nov); hover a date for its source")
     unread = f'<p class="honest">{escape(READ_FAILED)}.</p>' if data["unread"] else ""
     return (f'<section id="dates" class="kd"><h2>Key dates <span class="hint">{hint}</span></h2>{unread}'
-            f'<ol class="kd-list">{"".join(items)}</ol></section>')
+            f'{_rows_html(data)}</section>')
+
+
+_SHORT_LABELS = {
+    "next_restock_request": "Restock",
+    "next_tax": "Tax",
+    "opening": "Slots",
+    "first_restock_request": "First restock",
+    "first_tax": "First tax",
+    "fill_request": "Fill due",
+    "catalog": "Catalog",
+    "stocking": "Stocking",
+}
+
+
+def compact_html(panel_: dict | None) -> str:
+    """Compact top-right Key dates box for the dashboard header: one slim line after the start
+    (expandable for full check details without JS), or open when pre-start or overdue."""
+    if not panel_ or not panel_.get("ok"):
+        return ""
+    data = panel_["data"]
+    rows = data["rows"]
+    overdue = any(c["status"] == "overdue" for row in rows for c in row["checks"])
+    chips = []
+    shown_rows = rows if data["after_start"] else [r for r in rows if not r["passed"]][:2] or rows[-2:]
+    for row in shown_rows:
+        label = _SHORT_LABELS.get(row["key"], row["key"])
+        day_only = row["when"].split(",", 1)[0]
+        check = row["checks"][0] if row["checks"] else None
+        if check is not None:
+            badge = f' <span class="pill {TONES[check["status"]]}">{escape(check["pill"])}</span>'
+        else:
+            badge = f' <span class="dim">({escape(row["countdown"])})</span>'
+        chips.append(f'<span class="kd-chip"><b>{escape(label)}</b> {escape(day_only)}{badge}</span>')
+    is_open = (not data["after_start"]) or overdue
+    hint = ("Eastern &middot; after the start: the next restock and the next tax Saturday" if data["after_start"]
+            else "Eastern &middot; from David's answers (17 Nov) and email (20 Nov); hover a date for its source")
+    unread = f'<p class="honest">{escape(READ_FAILED)}.</p>' if data["unread"] else ""
+    summary = (f'<span class="kd-kicker">Key dates</span>'
+               + "".join(chips)
+               + '<span class="kd-caret" aria-hidden="true"></span>')
+    return (f'<details id="dates" class="kd-top{" kd-alert" if overdue else ""}" data-key="dates"'
+            f'{" open" if is_open else ""}><summary>{summary}</summary>'
+            f'<div class="kd-body"><p class="sub kd-hint">{hint}</p>{unread}{_rows_html(data)}</div></details>')
 
 
 STYLE = """
@@ -479,5 +526,22 @@ STYLE = """
 .kd-past .kd-when b, .kd-past .kd-what { color:var(--muted) }
 .kd-checks { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:3px }
 .kd-checks .pill { min-width:5.5em; text-align:center }
+/* Compact top-right Key dates box in the dashboard header. */
+.kd-top { background:var(--surface); border:1px solid var(--line); border-radius:10px; box-shadow:var(--shadow);
+  font-size:12px; min-width:0 }
+.kd-top.kd-alert { border-color:var(--bad) }
+.kd-top > summary { list-style:none; cursor:pointer; display:flex; flex-wrap:wrap; align-items:center;
+  gap:4px 10px; padding:5px 10px; color:var(--ink); font-size:12px }
+.kd-top > summary::-webkit-details-marker { display:none }
+.kd-top > summary:hover { background:var(--sunk); border-radius:9px }
+.kd-kicker { font-size:10px; font-weight:700; letter-spacing:.05em; text-transform:uppercase; color:var(--muted) }
+.kd-chip { display:inline-flex; align-items:center; gap:4px; white-space:nowrap }
+.kd-chip b { font-weight:600 }
+.kd-caret { margin-left:auto; color:var(--muted); font-size:11px }
+.kd-caret::after { content:"▸" }
+.kd-top[open] .kd-caret::after { content:"▾" }
+.kd-top[open] { width:100% }
+.kd-body { padding:6px 12px 10px; border-top:1px solid var(--line) }
+.kd-hint { margin:0 0 6px }
 @media (max-width:760px) { .kd-row { grid-template-columns:minmax(0, 1fr) } }
 """

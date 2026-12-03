@@ -28,7 +28,7 @@ from typing import Any
 
 from vending import dashboard
 
-DEMO, DEMO_STATE = "/dashboard/demo", "/dashboard/demo/state.json"
+DEMO, DEMO_ACTIVITY, DEMO_STATE = "/dashboard/demo", "/dashboard/demo/activity", "/dashboard/demo/state.json"
 LIVE = dashboard.DEMO_LIVE_HREF
 SNAPSHOT = Path(__file__).with_name("snapshot.json")
 # The Products page drawn from made-up data (`vending.products_page.DEMO_ROUTE`), linked from Back stock.
@@ -101,10 +101,18 @@ def load(path: Path = SNAPSHOT) -> dict:
 DEMO_RUN = "/dashboard/demo/run/"
 
 
+def _charts() -> dict[str, str]:
+    return {"products": DEMO_PRODUCTS, "run": DEMO_RUN, "overview": DEMO, "activity": DEMO_ACTIVITY}
+
+
 def page() -> str:
-    """The demo page: the live page's `render`, in demo mode."""
-    return dashboard.render(load(), json_href=DEMO_STATE, nav=NAV, demo=True,
-                            charts={"products": DEMO_PRODUCTS, "run": DEMO_RUN})
+    """The demo Overview page: the live page's `render`, in demo mode."""
+    return dashboard.render(load(), json_href=DEMO_STATE, nav=NAV, demo=True, charts=_charts())
+
+
+def activity_page() -> str:
+    """The demo Activity & audit page: the live page's `render_activity`, in demo mode."""
+    return dashboard.render_activity(load(), json_href=DEMO_STATE, nav=NAV, demo=True, charts=_charts())
 
 
 def run_data(run_id: int) -> dict | None:

@@ -1682,3 +1682,15 @@ def test_an_outage_without_the_workers_round_is_not_marked(monkeypatch):
     assert 'data-sync-ok="1"' not in reply.body
     handed = pages.respond("/dashboard", worker.State().public())
     assert handed.status == 503 and 'data-sync-ok="1"' in handed.body
+
+
+def test_activity_page_serves_behind_the_gate_with_the_same_snapshot(site, monkeypatch):
+    from vending import gate
+
+    status, headers, body = _get(site, "/dashboard/activity")
+    assert status == 200 and headers["Content-Security-Policy"] == pages.CSP_DASHBOARD
+    assert 'id="runs"' in body and 'id="calls"' in body and 'id="requests"' in body
+    assert 'href="/dashboard"' in body and 'aria-current="page">Activity &amp; audit' in body
+    monkeypatch.setattr(gate, "ENABLED", True)
+    assert gate.needs_password("/dashboard/activity") is True
+    assert gate.needs_password("/dashboard/demo/activity") is True

@@ -2129,13 +2129,24 @@ def machine_view(snap: dict) -> dict:
     return out
 
 
-def _attention_card(items: list[dict]) -> str:
-    """Needs attention, beside the machine while nothing is picked. Never cut short: the side scrolls first."""
+def _attention_badge(items: list[dict]) -> str:
     bad = sum(1 for a in items if a["level"] == "bad")
     warn = sum(1 for a in items if a["level"] == "warn")
-    badge = (_pill(_plural(bad, "problem"), "bad") if bad else _pill(_plural(warn, "check"), "warn") if warn
-             else _pill(_plural(len(items), "note"), "info") if items else _pill("all clear", "ok"))
-    return f'<div class="ops-card ops-attn" id="attention"><h3>Needs attention {badge}</h3>{_attention_html(items)}</div>'
+    return (_pill(_plural(bad, "problem"), "bad") if bad else _pill(_plural(warn, "check"), "warn") if warn
+            else _pill(_plural(len(items), "note"), "info") if items else _pill("all clear", "ok"))
+
+
+def _attention_card(items: list[dict]) -> str:
+    """Needs attention as a side card (kept for callers/tests)."""
+    return f'<div class="ops-card ops-attn" id="attention"><h3>Needs attention {_attention_badge(items)}</h3>{_attention_html(items)}</div>'
+
+
+def _attention_section(items: list[dict], activity_href: str | None = None) -> str:
+    """Needs attention, full width right below the status bar so alerts are never squeezed or buried on a phone."""
+    more = f'<a class="sec-link" href="{_e(activity_href)}">Activity &amp; audit &rarr;</a>' if activity_href else ""
+    cls = "attn-top attn-clear" if not items else "attn-top"
+    return (f'<section id="attention" class="{cls}">'
+            f'<h2>Needs attention {_attention_badge(items)}{more}</h2>{_attention_html(items)}</section>')
 
 
 def _pick(slot: str, inner: str, view: dict) -> str:
@@ -2244,15 +2255,14 @@ def _first_fill_lines(snap: dict) -> dict:
 
 def _cabinet_html(snap: dict, items: list[dict] | None = None) -> str:
     """In the machine, as one screen: the machine's whole front on the left (`vending.machine_art`);
-    on the right, Needs attention and the plan's changes, or, once one of ours is picked, its shelf
-    close up and its facts. On a phone the front comes first and the close-up is a sheet."""
-    items = attention(snap) if items is None else items
+    on the right, the plan's changes, or, once one of ours is picked, its shelf close up and its facts.
+    On a phone the front comes first and the close-up is a sheet."""
     plan = shown_plan(snap)
     now, sales, stock = snap["as_of"], snap["sales"], snap["stock"]
     view = machine_view(snap) if snap["ours"]["ok"] else {}
     face = {f"{r}{c}" for r in range(1, SHELVES + 1) for c in range(1, COLUMNS + 1)}
     shown = {s: v for s, v in view.items() if s in face}
-    home = f'<div class="ops-home">{_attention_card(items)}{_changes_html(snap, shown)}</div>'
+    home = f'<div class="ops-home">{_changes_html(snap, shown)}</div>'
     if not snap["ours"]["ok"]:
         return ('<section id="vm" class="vm" data-view="now"><h2>In the machine</h2>'
                 f'<div class="ops"><div class="ops-front">{_missing(snap["ours"])}</div>'
@@ -2426,21 +2436,28 @@ def _plan_html(snap: dict) -> str:
         head += (f'<p class="lede">Visit: <b>{_e(p["visit"] or "not given")}</b>'
                  + (f' &middot; {_e(p["reason"])}' if p["reason"] else "") + "</p>")
     head += '<p class="honest">A plan is a proposal, not a restock receipt.</p>'
-    controls = ""
+    chips_html = ""
+    only_box = ""
     if p["previous_run"] and changed:
         chips = "".join(
             f'<a class="pill {_change_tone(lab)}" href="#slot-{_e(s["slot"])}">{_e(s["slot"])} {_e(lab)}</a>'
             for s in changed for lab in (_changes(s["now"], s["before"], (sold.get(s["slot"]) or {}).get("price"))
                                          if s["now"] is not None else ["dropped"]))
-        controls = (f'<div class="chips">{chips}</div>'
-                    '<label class="only" hidden><input type="checkbox" id="changed-only"> '
+        chips_html = f'<div class="chips">{chips}</div>'
+        only_box = ('<label class="only" hidden><input type="checkbox" id="changed-only"> '
                     'Show changed slots only</label>')
     cells = "".join(_plan_cell(s, bool(p["previous_run"]), sold.get(s["slot"]), held.get(s["slot"]), _window(sales),
                                snap.get("wildcard"))
                     for s in p["slots"])
     columns = ('<div class="plan-head" aria-hidden="true"><span>Slot</span><span>Now</span>'
                '<span>Next restock</span><span></span></div>')
-    return head + controls + f'<div class="plan-grid" data-only="false">{columns}{cells}</div>'
+    total_slots = len(p["slots"])
+    summary_note = (f' &middot; {_plural(len(changed), "slot")} changed' if p["previous_run"] and changed else "")
+    slots_drawer = (f'<details class="fold-inner" data-key="sec-plan-slots"><summary>'
+                    f'All {_plural(total_slots, "slot")}{summary_note}'
+                    f'<span class="sec-caret" aria-hidden="true"></span></summary>'
+                    f'{only_box}<div class="plan-grid" data-only="false">{columns}{cells}</div></details>')
+    return head + chips_html + _words_html(plan) + slots_drawer
 
 
 def _first_fill_cell(row: dict, wildcard: str | None = None) -> str:
@@ -2474,8 +2491,7 @@ def _plan_section(snap: dict) -> str:
     if "weekly_plan" not in snap:
         hint = ("outlined slots changed &middot; open a slot for the agent's reason"
                 if p and p["previous_run"] else "open a slot for the agent's reason" if p else "")
-        return (f'<section id="plan"><h2>The plan <span class="hint">{hint}</span></h2>'
-                + _plan_html(snap) + _words_html(plan) + "</section>")
+        return f'<section id="plan"><h2>The plan <span class="hint">{hint}</span></h2>{_plan_html(snap)}</section>'
 
     hint = ""
     if not plan["ok"]:
@@ -2493,7 +2509,10 @@ def _plan_section(snap: dict) -> str:
                     if expected is not None and maximum is not None else "unknown")
             hint += f" &middot; Fill cost {cost} against the proposed {cap} cap"
             cells = "".join(_first_fill_cell(row, snap.get("wildcard")) for row in p["slots"])
-            body = f'<div class="plan-grid first-fill">{cells}</div>'
+            body = (f'<details class="fold-inner" data-key="sec-plan-slots"><summary>'
+                    f'All {_plural(len(p["slots"]), "first-fill slot")}'
+                    f'<span class="sec-caret" aria-hidden="true"></span></summary>'
+                    f'<div class="plan-grid first-fill">{cells}</div></details>')
     return ('<section id="plan"><h2>Plan for the first fill (stocked ~30 Nov) '
             f'<span class="hint">{hint}</span></h2>{body}</section>')
 
@@ -2592,6 +2611,7 @@ def _status_bar(snap: dict, items: list[dict] | None = None, charts: dict[str, s
     pages (`render`): the Spendable cell links to the development-spend chart when it is given."""
     now, s = snap["as_of"], snap["status"]
     charts = charts or {}
+    req_href = f'{charts["activity"]}#requests' if "activity" in charts else "#requests"
     spend_link = (f'<a href="{_e(charts["spend"])}">Development spend by week</a>' if "spend" in charts else "")
     items = attention(snap) if items is None else items
     state = verdict(items)
@@ -2659,9 +2679,9 @@ def _status_bar(snap: dict, items: list[dict] | None = None, charts: dict[str, s
     cutoff = s["next_cutoff"]
     if cutoff is None:
         cells.append(_cell("Order cutoff", "Thu 23:59", "Eastern &middot; install <code>tzdata</code> for a countdown",
-                           "#requests"))
+                           req_href))
     else:
-        cells.append(_cell("Order cutoff", _time(cutoff, "until", now), _time(cutoff, "etday"), "#requests",
+        cells.append(_cell("Order cutoff", _time(cutoff, "until", now), _time(cutoff, "etday"), req_href,
                            "warn" if cutoff - now < CUTOFF_SOON else ""))
 
     # Development spend before the real opening, then the competition balance. After the opening development
@@ -2721,9 +2741,9 @@ def _status_bar(snap: dict, items: list[dict] | None = None, charts: dict[str, s
         due = f" &middot; due {day:%a} {day.day} {day:%b}" if now < APPROVALS_DUE else ""
         left = f'<span class="{"bad-text" if not c["left"] else ""}">{_plural(c["left"], "place")} left</span>'
         cells.append(_cell("Catalog approvals", f'{by["approved"]} approved',
-                           f'{by["pending"]} pending{rejected}{extra} &middot; {left}{due}', "#requests"))
+                           f'{by["pending"]} pending{rejected}{extra} &middot; {left}{due}', req_href))
     else:
-        cells.append(_cell("Catalog approvals", '<span class="dim">&mdash;</span>', "not available", "#requests"))
+        cells.append(_cell("Catalog approvals", '<span class="dim">&mdash;</span>', "not available", req_href))
 
     # The plan: before the slot lock, the plan for the first fill; from it, the agent's plan for the next
     # restock (almost always the free Friday visit; a paid midweek visit is a restock too).
@@ -3289,8 +3309,82 @@ pre { margin:4px 0 0; font:12px ui-monospace, Consolas, monospace; background:va
 .closet li b { font-weight:600; overflow-wrap:anywhere } .closet li span { color:var(--muted); white-space:nowrap }
 footer { color:var(--muted); font-size:12px; text-align:center; margin:18px 0 8px }
 footer .visitors { margin:4px 0 0; font-size:11px; opacity:.8 }
+/* Two-page navigation bar + top-right Key dates strip. */
+.subbar { display:flex; flex-wrap:wrap; align-items:flex-start; justify-content:space-between; gap:8px 12px;
+  margin:0 0 10px }
+.tabs { display:inline-flex; flex-wrap:wrap; gap:4px; background:var(--surface); border:1px solid var(--line);
+  border-radius:10px; padding:3px; box-shadow:var(--shadow) }
+.tab { display:inline-flex; align-items:center; gap:6px; padding:4px 12px; border-radius:7px; font-size:13px;
+  font-weight:600; color:var(--muted); text-decoration:none; white-space:nowrap }
+.tab:hover { color:var(--ink); background:var(--sunk) }
+.tab[aria-current="page"] { background:var(--accent); color:var(--surface) }
+.tab .tcount { font-size:11px; font-weight:600; opacity:.8 }
+/* Full-width Needs attention at the top, never buried on a phone. */
+.attn-top { padding:8px 14px 10px; margin:8px 0 10px }
+.attn-top > h2 { margin-bottom:5px; align-items:center }
+.attn-top .attention, .attn-top div.attention.clear { margin:0 }
+.attn-top .attention { gap:4px }
+.attn-top .attention li { padding:5px 10px; gap:8px; font-size:12.5px; line-height:1.4 }
+.attn-top .attention .dot { width:18px; height:18px; font-size:11px }
+.attn-top.attn-clear { padding:8px 14px }
+.sec-link { margin-left:auto; font-size:12px; font-weight:500; text-decoration:none; white-space:nowrap }
+.sec-link:hover { text-decoration:underline }
+/* Money + Weekly report card side-by-side scoreboard row. */
+.score-row { margin:10px 0 12px; align-items:start }
+.score-row > section { margin:0 0 12px }
+.score-row #money h3 { margin:10px 0 5px }
+.score-row #money table.mpnl td { padding:3px 5px; font-size:13px }
+.score-row #money .plan113 { margin-top:8px }
+@media (min-width:1020px) {
+  .score-row { grid-template-columns:minmax(0, 1.15fr) minmax(0, .85fr); gap:14px }
+  .score-row > section { margin:0 }
+  .score-row #money .mtiles { grid-template-columns:repeat(3, minmax(0, 1fr)); gap:8px }
+  .score-row #money .mtile { padding:8px 10px }
+  .score-row #money .big { font-size:19px }
+  .score-row #money .mlow { grid-template-columns:minmax(0, 1.35fr) minmax(0, .65fr); gap:0 14px }
+  .score-row #money .plan113 { margin-top:24px } }
+/* Collapsible sections (native <details>, works without JS). */
+section:has(> details.sec-fold) { padding:0 }
+details.sec-fold > summary { list-style:none; cursor:pointer; display:flex; flex-wrap:wrap; align-items:center;
+  gap:6px 10px; padding:12px 16px; min-height:44px; color:var(--ink); font-size:15px }
+details.sec-fold > summary::-webkit-details-marker { display:none }
+details.sec-fold > summary:hover { background:var(--sunk); border-radius:11px }
+details.sec-fold[open] > summary { border-bottom:1px solid var(--line); border-radius:11px 11px 0 0 }
+details.sec-fold > summary .sec-title { font-weight:700 }
+details.sec-fold > summary .hint { font-weight:400; font-size:12px; color:var(--muted) }
+.sec-caret { margin-left:auto; color:var(--muted); font-size:12px; padding-left:4px }
+.sec-caret::after { content:"▸" }
+details[open] > summary > .sec-caret::after { content:"▾" }
+.sec-body { padding:12px 16px 14px }
+/* Inner collapsible drawer (20-slot plan rows). */
+details.fold-inner { margin-top:10px; border:1px solid var(--line); border-radius:9px; background:var(--sunk) }
+details.fold-inner > summary { list-style:none; cursor:pointer; display:flex; align-items:center; gap:8px;
+  padding:8px 12px; min-height:40px; font-size:13px; font-weight:600; color:var(--ink) }
+details.fold-inner > summary::-webkit-details-marker { display:none }
+details.fold-inner > summary:hover { background:var(--surface); border-radius:8px }
+details.fold-inner[open] > summary { border-bottom:1px solid var(--line); border-radius:8px 8px 0 0 }
+details.fold-inner > .only { margin:8px 10px 4px }
+details.fold-inner > .plan-grid { padding:8px 10px 10px }
+/* Directory card at bottom of Overview linking to Activity & audit and Products. */
+.more-dir { padding:12px 16px }
+.more-dir > h2 { margin-bottom:8px }
+.dir-grid { display:grid; grid-template-columns:minmax(0, 1fr); gap:10px }
+@media (min-width:860px) { .dir-grid { grid-template-columns:minmax(0, 1.35fr) minmax(0, .65fr) } }
+.dir-card { background:var(--sunk); border:1px solid var(--line); border-radius:10px; padding:10px 12px; min-width:0 }
+.dir-head { display:flex; flex-wrap:wrap; align-items:baseline; gap:6px 10px; margin-bottom:4px }
+.dir-head a.dir-title { font-size:14px; font-weight:700; text-decoration:none }
+.dir-head a.dir-title:hover { text-decoration:underline }
+.dir-links { display:flex; flex-wrap:wrap; gap:5px; margin-top:8px }
+.dir-links a, .jump-strip a { display:inline-flex; align-items:center; gap:4px; font-size:12px; padding:3px 9px;
+  border-radius:999px; border:1px solid var(--line); background:var(--surface); color:var(--ink); text-decoration:none }
+.dir-links a:hover, .jump-strip a:hover { border-color:var(--accent); color:var(--accent) }
+.jump-strip { display:flex; flex-wrap:wrap; gap:6px; margin:0 0 12px }
+.stack { display:flex; flex-direction:column; gap:14px; min-width:0 }
+.stack > section { margin:0 }
 @media (max-width:640px) {
   main { padding:12px } .big { font-size:19px } header.top .meta { margin-left:0; width:100% }
+  .subbar { gap:6px } .tabs { width:100% } .tab { flex:1 1 auto; justify-content:center; padding:6px 10px }
+  .kd-top { width:100% }
   .strip { grid-template-columns:repeat(2, minmax(0, 1fr)) } .sc { padding:6px 9px }
   .sc:nth-child(n) { border-left:1px solid var(--line); border-top:1px solid var(--line) }
   .sc:nth-child(odd) { border-left:0 } .sc:nth-child(-n+2) { border-top:0 } .sc .sv { font-size:15px }
@@ -3449,14 +3543,24 @@ SCRIPT = """(function () {
     if (back) back.focus({preventScroll: true});
   }
   function openSlot(id) {
-    var d = document.getElementById(id);
-    if (!d || d.tagName !== 'DETAILS') return;
-    if (only && !d.classList.contains('changed')) { only = false; save(PFX + 'changed', '0'); filter(); }
-    d.open = true;
+    if (!id) return;
+    var el = document.getElementById(id);
+    if (!el) return;
+    // Open any ancestor <details> (for example the 20-slot plan drawer or a collapsed section).
+    for (var p = el.parentNode; p && p.tagName; p = p.parentNode) {
+      if (p.tagName === 'DETAILS') p.open = true;
+    }
+    if (el.tagName === 'DETAILS') {
+      if (only && !el.classList.contains('changed')) { only = false; save(PFX + 'changed', '0'); filter(); }
+      el.open = true;
+    } else {
+      var fold = el.querySelector('details.sec-fold');
+      if (fold) fold.open = true;
+    }
   }
   document.addEventListener('click', function (e) {
     var t = e.target.closest ? e.target : e.target.parentElement;
-    var b = t.closest('.filter button'), v = t.closest('.vm .seg button'), a = t.closest('a[href^="#slot-"]');
+    var b = t.closest('.filter button'), v = t.closest('.vm .seg button'), a = t.closest('a[href^="#"]');
     if (b) { show = b.getAttribute('data-show'); save(PFX + 'show', show); filter(); }
     if (v) { view = v.getAttribute('data-view'); save(PFX + 'view', view); filter(); }
     if (a) openSlot(a.getAttribute('href').slice(1));
@@ -3530,16 +3634,18 @@ SCRIPT = """(function () {
       var fresh = doc.querySelector('main'), main = document.querySelector('main');
       if (!fresh || !main) throw new Error('no page');
       if (doc.title) document.title = doc.title;   // the verdict in the tab follows the page
-      var open = Array.prototype.map.call(main.querySelectorAll('details[open][data-key]'),
-                                          function (d) { return d.getAttribute('data-key'); });
+      var state = {};
+      main.querySelectorAll('details[data-key]').forEach(function (d) {
+        state[d.getAttribute('data-key')] = d.open;
+      });
       var panel = document.querySelector('.vm-panel'), side = document.querySelector('.ops-side');
       var scrolled = [panel ? panel.scrollTop : 0, side ? side.scrollTop : 0];
       // Keyboard focus, by the focused element's id: the swap replaces it with an equal new one.
       var focused = main.contains(document.activeElement) ? document.activeElement.id : '';
       main.innerHTML = fresh.innerHTML;
-      open.forEach(function (k) {
+      Object.keys(state).forEach(function (k) {
         var d = main.querySelector('details[data-key="' + CSS.escape(k) + '"]');
-        if (d) d.open = true;
+        if (d) d.open = state[k];
       });
       failed = false; lastOk = Date.now(); filter(); times();
       panel = document.querySelector('.vm-panel'); side = document.querySelector('.ops-side');
@@ -3581,92 +3687,171 @@ def pickable(snap: dict, picked: str | None) -> str | None:
     return picked if face and picked in our_selections(snap) else None
 
 
-def render(snap: dict, refresh: int = REFRESH_SECONDS, json_href: str = "state.json",
-           nav: tuple[tuple[str, str], ...] = (), demo: bool = False,
-           charts: dict[str, str] | None = None, picked: str | None = None) -> str:
-    """The page. `json_href` is where its JSON twin lives, and `nav` is (label, href) links to
-    sibling pages, for a server that mounts this page under a path beside others. `picked` is the
-    request's `?sel=`: without scripts the timed reload keeps it, when it is one of ours.
+def _fold_section(sec_id: str, key: str, title: str, meta_html: str, body_html: str,
+                  open_default: bool = False) -> str:
+    """A full section wrapped in a native <details> drawer (works without JS; state kept across refreshes)."""
+    return (f'<section id="{_e(sec_id)}"><details class="sec-fold" data-key="{_e(key)}"'
+            f'{" open" if open_default else ""}><summary><span class="sec-title">{title}</span>'
+            f'{meta_html}<span class="sec-caret" aria-hidden="true"></span></summary>'
+            f'<div class="sec-body">{body_html}</div></details></section>')
 
-    `demo` is for the made-up copy (`vending.demo`): a banner on top, "DEMO" in the tab title, and a
-    fixed page. It never refreshes and keeps the times the server wrote, because the page's script would
-    otherwise measure "3 days ago" and "in 1 day" from the viewer's own clock, not the snapshot's.
 
-    `charts` is where that server serves the chart pages, by name ("money", "pnl", "spend"): the money
-    panel and the spend tile link to the ones given. Run on its own, the page has none. "products" is the
-    Products page (#55), linked from Back stock."""
-    charts = charts or {}
+def _leaderboards_meta(panel: dict) -> str:
+    if not panel.get("ok"):
+        return '<span class="pill muted">unavailable</span>'
+    d = panel["data"]
+    if not d.get("opened"):
+        return '<span class="hint">starts at the ledger opening</span>'
+    if d.get("assignment_missing"):
+        return '<span class="pill warn">no slot assignment</span>'
+    top = (d.get("this_week") or {}).get("product") or (d.get("since_opening") or {}).get("product") or []
+    if not top:
+        return '<span class="hint">no product sales linked yet</span>'
+    lead = top[0]
+    return (f'<span class="hint">#1 <b>{_e(lead["name"])}</b> ({int(lead["units"])} sold)'
+            ' &middot; top 10 by SKU, flavor &amp; brand</span>')
+
+
+def _price_checks_meta(panel: dict) -> tuple[str, bool]:
+    if not panel.get("ok"):
+        return '<span class="pill muted">unavailable</span>', False
+    d = panel["data"]
+    runs = d.get("runs") or []
+    drinks = d.get("drinks") or []
+    bits = []
+    problem = False
+    if runs:
+        last = runs[0]
+        outcome = last.get("outcome") or "unknown"
+        tone = {"ok": "ok", "partial": "warn", "halted": "warn", "failed": "bad", "missed": "bad"}.get(outcome, "muted")
+        bits.append(_pill(outcome, tone))
+        problem = outcome in ("failed", "missed")
+        if last.get("drinks") is not None:
+            bits.append(f'<span class="hint">{int(last["drinks"])} drinks checked &middot; '
+                        f'{int(last.get("changed") or 0)} changed &middot; '
+                        f'{int(last.get("failures") or 0)} failed</span>')
+    if not bits:
+        bits.append(f'<span class="hint">{_plural(len(drinks), "planned drink")} &middot; weekly checks &amp; sourcing</span>')
+    return " ".join(bits), problem
+
+
+def _plan_history_meta(panel: dict) -> str:
+    if not panel.get("ok"):
+        return '<span class="pill muted">unavailable</span>'
+    d = panel["data"]
+    if not d.get("opened"):
+        return '<span class="hint">starts at the ledger opening</span>'
+    weeks = d.get("weeks") or []
+    return f'<span class="hint">{_plural(len(weeks), "week")} &middot; Sat&ndash;Fri, Eastern</span>'
+
+
+def _forecast_meta(panel: dict) -> str:
+    if not panel.get("ok"):
+        return '<span class="pill muted">unavailable</span>'
+    d = panel["data"]
+    if not d.get("opened"):
+        return '<span class="hint">starts at the ledger opening</span>'
+    weeks = d.get("weeks") or []
+    return f'<span class="hint">{_plural(len(weeks), "week")} &middot; per-slot expected vs sold</span>'
+
+
+def _closet_meta(stock: dict) -> str:
+    if not stock.get("ok"):
+        return '<span class="pill muted">unavailable</span>'
+    closet = stock["data"].get("closet") or []
+    if not closet:
+        return '<span class="hint">empty by the receipts</span>'
+    total = sum(c["units"] for c in closet)
+    return f'<span class="hint">{_plural(total, "unit")} of {_plural(len(closet), "product")}</span>'
+
+
+def _page_head(snap: dict, state: str, refresh: int, json_href: str, nav: tuple[tuple[str, str], ...],
+               demo: bool, charts: dict[str, str], active: str) -> str:
+    """Shared header, view switcher tabs (Overview / Activity & audit), and compact top-right Key dates."""
     now = snap["as_of"]
-    # Without scripts the page reloads itself; a pick of ours goes along (a #fragment never reaches us).
-    picked = pickable(snap, picked)
-    reload_to = f"?{visits.REFRESH_QUERY}" + (f"&sel={picked}#sel-{picked}" if picked else "")
     links = "".join(f' &middot; <a href="{_e(href)}">{_e(label)}</a>' for label, href in nav)
-    items = snap.get("attention")
-    if items is None:
-        items = attention(snap)
-    alerts = snap.get("alerts")
-    if alerts is None:                       # a snapshot made before the banner existed
-        alerts = build_alerts(snap)
-    state = verdict(items)
     head = (f'<header class="top">{mascot_svg(state)}<h1>Agent dashboard</h1>'
             + (f'<a class="chartlink" href="{_e(charts["money"])}">Money chart</a>' if "money" in charts else "")
             + f'<span class="meta">Read-only &middot; as of {_time(now)} &middot; <span id="live">'
             + ("fixed snapshot, never refreshes" if demo else f"refreshes every {int(refresh)} s")
             + f'</span> &middot; <a href="{_e(json_href)}">JSON</a>{links}</span></header>')
-    chart_links = " &middot; ".join(f'<a href="{_e(charts[name])}">{label}</a>' for name, label in
-                                    (("money", "Money by day"), ("pnl", "Weekly P&amp;L")) if name in charts)
-    money = (f'<section id="money"><h2>Money <span class="hint">from the ledger &middot; exact to the cent'
-             " &middot; the competition counts from the ledger's opening; spend before it is development"
-             f'</span></h2>' + (f'<p class="charts">Charts: {chart_links}</p>' if chart_links else "")
-             + f'{money_panel.html(snap["money"], charts.get("pnl"))}</section>' if "money" in snap else "")
-    pricing = pricing_panel.html(snap["pricing"], snap["ours"]) if "pricing" in snap else ""
-    price_checks = (f'<section id="price-checks"><h2>Price checks <span class="hint">weekly checks &middot; '
-                    f'lookup log &middot; sourcing &middot; Eastern</span></h2>{price_check_panel.html(snap["price_check_panel"])}'
-                    '</section>' if "price_check_panel" in snap else "")
-    shown_runs = {r["id"] for r in snap["runs"]["data"]} if snap["runs"]["ok"] else set()
-    history = (f'<section id="plan-history"><h2>Plan history <span class="hint">Sat&ndash;Fri, Eastern &middot; newest '
-               f'first &middot; live runs from the opening</span></h2>{plan_history.html(snap["plan_history"], shown_runs)}'
-               '</section>' if "plan_history" in snap else "")
-    boards = (f'<section id="leaderboards"><h2>Product leaderboards</h2>{leaderboards.html(snap["leaderboards"])}</section>'
-              if "leaderboards" in snap else "")
-    report = (f'<section id="report-card"><h2>Weekly report card <span class="hint">computed in code &middot; '
-              f'Saturday to Friday, Eastern</span></h2>{report_card.cards_html(snap["report_cards"])}</section>'
-              if "report_cards" in snap else "")
-    forecast = (f'<section id="forecast"><h2>Forecast vs actual <span class="hint">per slot &middot; Saturday to '
-                f'Friday, Eastern</span></h2>'
-                f'{forecast_panel.html(snap["forecast"])}</section>' if "forecast" in snap else "")
-    incidents = (f'<section id="incidents"><h2>Incident log <span class="hint">since the opening</span></h2>'
-                 f'{report_card.incidents_html(snap["incidents"])}</section>' if "incidents" in snap else "")
-    tracking = (f'<section id="tracking"><h2>Tracking check <span class="hint">our books, checked by the bridge'
-                f' &middot; newest first</span></h2>{tracking_daily.panel_html(snap["tracking"])}</section>'
-                if "tracking" in snap else "")
-    body = (head + _status_bar(snap, items, charts) + key_dates.html(snap.get("key_dates"))
-            + _cabinet_html(snap, items) + pricing + price_checks + money
-            + _development_html(snap.get("development_spend"), charts.get("spend")) + tracking
-            + _plan_section(snap) + history
-            + report + forecast + incidents
-            + '<div class="grid2">'
-            + f'<section id="runs"><h2>Runs <span class="hint">newest first &middot; chips are what each plan '
-              f'changed</span></h2>{_runs_html(snap["runs"], now, charts.get("run"))}</section>'
-            + f'<section id="calls"><h2>Tool calls <span class="hint">last {ACTIVITY_ROWS}</span></h2>'
-              f'{_activity_html(snap["activity"], snap["recent_calls"])}</section>'
-            + "</div>"
-            + '<div class="grid2">'
-            + f'<section id="requests"><h2>Requests</h2>'
-              f'{_requests_html(snap["purchase_requests"], snap["catalog_requests"], now)}</section>'
-            + f'<section id="closet"><h2>Back stock <span class="hint">the closet, from receipts</span></h2>'
-              + (f'<p class="charts"><a href="{_e(charts["products"])}">Every product we can order</a>, with our '
-                 'sourcing and this back stock</p>' if "products" in charts else "")
-              + f'{_closet_html(snap["stock"])}</section>'
-            + "</div>"
-            + boards
-            + ('<footer>Made-up data from a fixed snapshot, shown with the live page\'s own code. Nothing here is '
-               f'read from our database. The live page is <a href="{DEMO_LIVE_HREF}">{DEMO_LIVE_HREF}</a>.</footer>'
-               if demo else
-               '<footer>This page only reads. To stop the agent: <code>python -m vending.halt on --by NAME</code>'
-               + _visitors_line(snap) + '</footer>'))
-    # The query marks the reload as one, so the visit counter doesn't count it (`vending.visits`).
-    # The demo never reloads.
+    tabs = ""
+    if "overview" in charts and "activity" in charts:
+        inc_total = snap["incidents"]["data"]["total"] if snap.get("incidents", {}).get("ok") and snap["incidents"]["data"].get("opened") else None
+        inc_bit = f' <span class="tcount">({inc_total} inc)</span>' if inc_total else ""
+        ov_cur = ' aria-current="page"' if active == "overview" else ""
+        ac_cur = ' aria-current="page"' if active == "activity" else ""
+        tabs = (f'<nav class="tabs" aria-label="Dashboard views">'
+                f'<a class="tab" href="{_e(charts["overview"])}"{ov_cur}>Overview</a>'
+                f'<a class="tab" href="{_e(charts["activity"])}"{ac_cur}>Activity &amp; audit{inc_bit}</a>'
+                f'</nav>')
+    dates = key_dates.compact_html(snap.get("key_dates"))
+    subbar = f'<div class="subbar">{tabs}{dates}</div>' if (tabs or dates) else ""
+    return head + subbar
+
+
+def _more_dir_html(snap: dict, charts: dict[str, str]) -> str:
+    """Bottom directory on Overview: live counts and direct links to Activity & audit and Products/back stock."""
+    act = charts.get("activity")
+    prod = charts.get("products")
+    if not act and not prod:
+        return ""
+    cards = []
+    if act:
+        runs_n = len(snap["runs"]["data"]) if snap.get("runs", {}).get("ok") else None
+        calls_n = len(snap["activity"]["data"]) if snap.get("activity", {}).get("ok") else None
+        req_n = len(snap["purchase_requests"]["data"]) if snap.get("purchase_requests", {}).get("ok") else None
+        inc_n = (snap["incidents"]["data"]["total"]
+                 if snap.get("incidents", {}).get("ok") and snap["incidents"]["data"].get("opened") else None)
+        anchors = [
+            ("#runs", f"Runs ({runs_n})" if runs_n is not None else "Runs"),
+            ("#calls", f"Tool calls ({calls_n})" if calls_n is not None else "Tool calls"),
+            ("#requests", f"Requests ({req_n})" if req_n is not None else "Requests"),
+            ("#incidents", f"Incidents ({inc_n})" if inc_n is not None else "Incidents"),
+            ("#tracking", "Tracking check"),
+            ("#price-checks", "Price checks"),
+            ("#plan-history", "Plan history"),
+            ("#forecast", "Forecast vs actual"),
+            ("#dev-spend", "Dev spend"),
+        ]
+        chips = "".join(f'<a href="{_e(act)}{href}">{_e(label)}</a>' for href, label in anchors)
+        cards.append(
+            f'<div class="dir-card"><div class="dir-head">'
+            f'<a class="dir-title" href="{_e(act)}">Activity &amp; audit &rarr;</a>'
+            f'<span class="sub">Runs, tool calls, orders, incidents, reconciliation &amp; history</span></div>'
+            f'<div class="dir-links">{chips}</div></div>')
+    if prod:
+        closet = snap["stock"]["data"]["closet"] if snap.get("stock", {}).get("ok") else []
+        total = sum(c["units"] for c in closet)
+        stock_line = (f'{_plural(total, "unit")} of {_plural(len(closet), "product")} in back stock'
+                      if closet else "Back stock empty by the receipts")
+        extra_links = [f'<a href="{_e(prod)}">Catalog, sourcing &amp; back stock</a>']
+        if "money" in charts:
+            extra_links.append(f'<a href="{_e(charts["money"])}">Money chart</a>')
+        if "pnl" in charts:
+            extra_links.append(f'<a href="{_e(charts["pnl"])}">Weekly P&amp;L</a>')
+        if "spend" in charts:
+            extra_links.append(f'<a href="{_e(charts["spend"])}">Dev spend</a>')
+        cards.append(
+            f'<div class="dir-card"><div class="dir-head">'
+            f'<a class="dir-title" href="{_e(prod)}">Products &amp; back stock &rarr;</a>'
+            f'<span class="sub">{_e(stock_line)}</span></div>'
+            f'<div class="dir-links">{"".join(extra_links)}</div></div>')
+    return (f'<section id="more-pages" class="more-dir"><h2>More details '
+            f'<span class="hint">moved off the main page to keep this view short</span></h2>'
+            f'<div class="dir-grid">{"".join(cards)}</div></section>')
+
+
+def _footer_html(snap: dict, demo: bool) -> str:
+    if demo:
+        return ('<footer>Made-up data from a fixed snapshot, shown with the live page\'s own code. Nothing here is '
+                f'read from our database. The live page is <a href="{DEMO_LIVE_HREF}">{DEMO_LIVE_HREF}</a>.</footer>')
+    return ('<footer>This page only reads. To stop the agent: <code>python -m vending.halt on --by NAME</code>'
+            + _visitors_line(snap) + '</footer>')
+
+
+def _wrap_page(body: str, alerts: list[dict], state: str, refresh: int, demo: bool,
+               reload_to: str, title_suffix: str = "") -> str:
     reload = ("" if demo else
               f'<noscript><meta http-equiv="refresh" content="{int(refresh)}; url={_e(reload_to)}"></noscript>')
     banner = (f'<div class="demo-banner" role="note">{_e(DEMO_BANNER)}<a href="{DEMO_LIVE_HREF}">{DEMO_LIVE_HREF}</a>'
@@ -3675,11 +3860,148 @@ def render(snap: dict, refresh: int = REFRESH_SECONDS, json_href: str = "state.j
             f'<meta name="viewport" content="width=device-width, initial-scale=1">'
             + ('<meta name="robots" content="noindex">' if demo else "")
             + reload
-            + f'<title>{DEMO_TITLE if demo else ""}{_VERDICT_TEXT[state]} &middot; Agent dashboard</title>'
+            + f'<title>{DEMO_TITLE if demo else ""}{_VERDICT_TEXT[state]} &middot; {title_suffix}Agent dashboard</title>'
             f'<style>{STYLE}{machine_art.STYLE}{key_dates.STYLE}</style></head><body>{banner}'
             f'<main>{_alerts_html(alerts)}{body}</main>'
             f'<script>{SCRIPT % (int(refresh), int(demo), DEMO_STORAGE if demo else LIVE_STORAGE, visits.REFRESH_HEADER)}'
             '</script></body></html>')
+
+
+def render(snap: dict, refresh: int = REFRESH_SECONDS, json_href: str = "state.json",
+           nav: tuple[tuple[str, str], ...] = (), demo: bool = False,
+           charts: dict[str, str] | None = None, picked: str | None = None) -> str:
+    """The Overview page (`/dashboard`). `json_href` is where its JSON twin lives, and `nav` is
+    (label, href) links to sibling pages. `picked` is the request's `?sel=`: without scripts the
+    timed reload keeps it, when it is one of ours.
+
+    Order: failure banner, header + view tabs + top-right Key dates, status bar, Needs attention,
+    Money & Weekly report card (side-by-side on desktop), In the machine (with Plan changes /
+    Close-up), The plan (summary & notes open, 20-slot list collapsible), collapsible Pricing and
+    Product leaderboards, and the directory to Activity & audit and Products."""
+    charts = charts or {}
+    picked = pickable(snap, picked)
+    reload_to = f"?{visits.REFRESH_QUERY}" + (f"&sel={picked}#sel-{picked}" if picked else "")
+    items = snap.get("attention")
+    if items is None:
+        items = attention(snap)
+    alerts = snap.get("alerts")
+    if alerts is None:                       # a snapshot made before the banner existed
+        alerts = build_alerts(snap)
+    state = verdict(items)
+    head = _page_head(snap, state, refresh, json_href, nav, demo, charts, active="overview")
+    chart_links = " &middot; ".join(f'<a href="{_e(charts[name])}">{label}</a>' for name, label in
+                                    (("money", "Money by day"), ("pnl", "Weekly P&amp;L")) if name in charts)
+    money = (f'<section id="money"><h2>Money <span class="hint">from the ledger &middot; exact to the cent</span></h2>'
+             + (f'<p class="charts">Charts: {chart_links}</p>' if chart_links else "")
+             + f'{money_panel.html(snap["money"], charts.get("pnl"))}</section>' if "money" in snap else "")
+    act_href = charts.get("activity")
+    rc_links = (f'<a class="sec-link" href="{_e(act_href)}#forecast">Forecast &amp; incidents &rarr;</a>'
+                if act_href else "")
+    report = (f'<section id="report-card"><h2>Weekly report card <span class="hint">Sat&ndash;Fri, Eastern</span>'
+              f'{rc_links}</h2>{report_card.cards_html(snap["report_cards"])}</section>'
+              if "report_cards" in snap else "")
+    scoreboard = (f'<div class="grid2 score-row">{money}{report}</div>' if (money and report)
+                  else money + report)
+    if "pricing" in snap:
+        pr_meta, pr_problem = pricing_panel.summary_meta(snap["pricing"], snap["ours"])
+        pricing = _fold_section("pricing", "sec-pricing", "Pricing", pr_meta,
+                                pricing_panel.body_html(snap["pricing"], snap["ours"]), open_default=pr_problem)
+    else:
+        pricing = ""
+    boards = (_fold_section("leaderboards", "sec-leaderboards", "Product leaderboards",
+                            _leaderboards_meta(snap["leaderboards"]), leaderboards.html(snap["leaderboards"]))
+              if "leaderboards" in snap else "")
+    body = (head + _status_bar(snap, items, charts)
+            + _attention_section(items, act_href)
+            + scoreboard
+            + _cabinet_html(snap, items)
+            + _plan_section(snap)
+            + pricing
+            + boards
+            + _more_dir_html(snap, charts)
+            + _footer_html(snap, demo))
+    return _wrap_page(body, alerts, state, refresh, demo, reload_to)
+
+
+def render_activity(snap: dict, refresh: int = REFRESH_SECONDS, json_href: str = "state.json",
+                    nav: tuple[tuple[str, str], ...] = (), demo: bool = False,
+                    charts: dict[str, str] | None = None) -> str:
+    """The Activity & audit page (`/dashboard/activity`): runs, tool calls, purchase & catalog
+    requests, tracking checks, development spend, incident log, plus collapsible deep dives for
+    price checks, plan history, forecast vs actual, and back stock. Uses the same snapshot."""
+    charts = charts or {}
+    now = snap["as_of"]
+    items = snap.get("attention")
+    if items is None:
+        items = attention(snap)
+    alerts = snap.get("alerts")
+    if alerts is None:
+        alerts = build_alerts(snap)
+    state = verdict(items)
+    head = _page_head(snap, state, refresh, json_href, nav, demo, charts, active="activity")
+    jumps = [("#runs", "Runs"), ("#calls", "Tool calls"), ("#requests", "Requests")]
+    if "tracking" in snap:
+        jumps.append(("#tracking", "Tracking check"))
+    if snap.get("development_spend"):
+        jumps.append(("#dev-spend", "Dev spend"))
+    if "incidents" in snap:
+        jumps.append(("#incidents", "Incident log"))
+    if "price_check_panel" in snap:
+        jumps.append(("#price-checks", "Price checks"))
+    if "plan_history" in snap:
+        jumps.append(("#plan-history", "Plan history"))
+    if "forecast" in snap:
+        jumps.append(("#forecast", "Forecast vs actual"))
+    jumps.append(("#closet", "Back stock"))
+    jump_bar = ('<nav class="jump-strip" aria-label="Sections">'
+                + "".join(f'<a href="{href}">{label}</a>' for href, label in jumps) + "</nav>")
+
+    runs_sec = (f'<section id="runs"><h2>Runs <span class="hint">newest first &middot; chips are what each plan '
+                f'changed</span></h2>{_runs_html(snap["runs"], now, charts.get("run"))}</section>')
+    calls_sec = (f'<section id="calls"><h2>Tool calls <span class="hint">last {ACTIVITY_ROWS}</span></h2>'
+                 f'{_activity_html(snap["activity"], snap["recent_calls"])}</section>')
+    req_sec = (f'<section id="requests"><h2>Requests</h2>'
+               f'{_requests_html(snap["purchase_requests"], snap["catalog_requests"], now)}</section>')
+    tracking_sec = (f'<section id="tracking"><h2>Tracking check <span class="hint">our books, checked by the bridge'
+                    f' &middot; newest first</span></h2>{tracking_daily.panel_html(snap["tracking"])}</section>'
+                    if "tracking" in snap else "")
+    dev_sec = _development_html(snap.get("development_spend"), charts.get("spend"))
+    right_col = f'<div class="stack">{tracking_sec}{dev_sec}</div>' if (tracking_sec or dev_sec) else ""
+    req_row = f'<div class="grid2">{req_sec}{right_col}</div>' if right_col else req_sec
+
+    incidents_sec = (f'<section id="incidents"><h2>Incident log <span class="hint">since the opening</span></h2>'
+                     f'{report_card.incidents_html(snap["incidents"])}</section>' if "incidents" in snap else "")
+
+    if "price_check_panel" in snap:
+        pc_meta, pc_open = _price_checks_meta(snap["price_check_panel"])
+        price_checks = _fold_section("price-checks", "sec-price-checks", "Price checks", pc_meta,
+                                     price_check_panel.html(snap["price_check_panel"]), open_default=pc_open)
+    else:
+        price_checks = ""
+    shown_runs = {r["id"] for r in snap["runs"]["data"]} if snap["runs"]["ok"] else set()
+    history = (_fold_section("plan-history", "sec-plan-history", "Plan history",
+                             _plan_history_meta(snap["plan_history"]),
+                             plan_history.html(snap["plan_history"], shown_runs))
+               if "plan_history" in snap else "")
+    forecast = (_fold_section("forecast", "sec-forecast", "Forecast vs actual",
+                              _forecast_meta(snap["forecast"]), forecast_panel.html(snap["forecast"]))
+                if "forecast" in snap else "")
+    closet_body = ((f'<p class="charts"><a href="{_e(charts["products"])}">Every product we can order</a>, with our '
+                    'sourcing and this back stock</p>' if "products" in charts else "")
+                   + _closet_html(snap["stock"]))
+    closet = _fold_section("closet", "sec-closet", "Back stock", _closet_meta(snap["stock"]), closet_body)
+
+    body = (head + jump_bar
+            + f'<div class="grid2">{runs_sec}{calls_sec}</div>'
+            + req_row
+            + incidents_sec
+            + price_checks
+            + history
+            + forecast
+            + closet
+            + _footer_html(snap, demo))
+    return _wrap_page(body, alerts, state, refresh, demo, f"?{visits.REFRESH_QUERY}",
+                      title_suffix="Activity &amp; audit &middot; ")
 
 
 def _error_page(message: str) -> str:
@@ -3694,8 +4016,9 @@ def _error_page(message: str) -> str:
 
 # --- Server -------------------------------------------------------------------------------------
 
-# The Products page (#55) beside the page this server draws, and a run's page (`vending.run_page`) by its id.
+# The Products page (#55), Activity & audit page, and a run's page (`vending.run_page`) by its id.
 PRODUCTS_PATH = "/products"
+ACTIVITY_PATH = "/activity"
 RUN_PATH = "/run/"
 
 
@@ -3709,7 +4032,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(403, "text/plain; charset=utf-8", "open this page as 127.0.0.1 or localhost")
         from vending import run_page
         followed = run_page.parse(path, RUN_PATH)
-        if path not in ("/", "/state.json", PRODUCTS_PATH) and followed is None:
+        if path not in ("/", "/state.json", PRODUCTS_PATH, ACTIVITY_PATH) and followed is None:
             return self._send(404, "text/plain; charset=utf-8", "not found")
         try:
             with connect() as conn:
@@ -3736,10 +4059,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, "text/html; charset=utf-8", products_page.html(data, nav=(("Agent dashboard", "/"),)))
         if path == "/state.json":
             return self._send(200, "application/json", to_json(snap))
+        local_charts = {"products": PRODUCTS_PATH, "run": RUN_PATH, "overview": "/", "activity": ACTIVITY_PATH}
+        if path == ACTIVITY_PATH:
+            return self._send(200, "text/html; charset=utf-8",
+                              render_activity(snap, nav=(("Products", PRODUCTS_PATH),), charts=local_charts))
         picked = parse_qs(urlsplit(self.path).query).get("sel", [None])[0]
         self._send(200, "text/html; charset=utf-8",
-                   render(snap, picked=picked, nav=(("Products", PRODUCTS_PATH),),
-                          charts={"products": PRODUCTS_PATH, "run": RUN_PATH}))
+                   render(snap, picked=picked, nav=(("Products", PRODUCTS_PATH),), charts=local_charts))
 
     def _send(self, code: int, content_type: str, body: str) -> None:
         data = body.encode("utf-8")

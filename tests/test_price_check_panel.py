@@ -87,8 +87,8 @@ def test_a_fresh_database_says_no_check_has_run_and_when_the_first_is_due(page_c
     # Off, so when the first would be due: the default times from PRICE_CHECK_FROM, Tue 15 Dec after NOW.
     assert s["next_at"] == datetime(2026, 12, 15, 17, 0, tzinfo=timezone.utc)
     assert d["spend"]["week"] == 0 and d["spend"]["opened"] is False and d["spend"]["since_opening"] is None
-    page = dashboard.render(snap)
-    section = page[page.index('id="price-checks"'):page.index('id="money"')]
+    page = dashboard.render_activity(snap)
+    section = page.split('id="price-checks"', 1)[1].split("</section>", 1)[0]
     assert "First due" in section and "Tue 15 Dec, 12:00 PM ET" in section and "No drinks" in section
 
 
@@ -99,7 +99,7 @@ def test_before_the_opening_the_first_run_is_due_on_the_first_day_and_spend_is_t
     d = snap["price_check_panel"]["data"]
     assert d["schedule"]["next_at"] == datetime(2026, 12, 1, 17, 0, tzinfo=timezone.utc)     # Tue 1 Dec 12:00 ET
     assert d["spend"]["opened"] is False and d["spend"]["week"] == Decimal("0.2500")
-    section = dashboard.render(snap).split('id="price-checks"')[1].split("</section>")[0]
+    section = dashboard.render_activity(snap).split('id="price-checks"')[1].split("</section>")[0]
     assert "Tue 1 Dec, 12:00 PM ET" in section and "test spend" in section and "not opened" in section
 
 
@@ -127,7 +127,7 @@ def test_the_weekly_runs_show_newest_first_with_their_model_and_counts(conn, pag
     assert [r["outcome"] for r in runs] == ["partial", "done"]
     assert runs[0]["models"] == ["claude-haiku-5-5", "claude-sonnet-5-5"] and runs[1]["models"] == []
     assert (runs[0]["drinks"], runs[0]["changed"], runs[0]["failures"]) == (16, 3, 2)
-    section = dashboard.render(snap).split('id="price-checks"')[1].split("</section>")[0]
+    section = dashboard.render_activity(snap).split('id="price-checks"')[1].split("</section>")[0]
     assert "Next due" in section and "compare all stores" in section and "$1.18" in section
     assert "dry run" in section
 
@@ -165,7 +165,7 @@ def test_each_store_shows_its_latest_price_and_the_cheapest_fresh_one(conn, page
     assert d["cheapest"] == "Costco"
     assert d["primary"]["store"] == "Walmart" and d["alternate"]["store"] == "Costco"
     assert codes(d) == []          # Amazon isn't a store we buy from, so its miss isn't a flag
-    section = dashboard.render(snap).split('id="price-checks"')[1].split("</section>")[0]
+    section = dashboard.render_activity(snap).split('id="price-checks"')[1].split("</section>")[0]
     assert "Coca-Cola 20 oz" in section and COKE in section and "cheapest" in section
 
 
@@ -224,7 +224,7 @@ def test_an_unknown_price_shows_as_unknown_never_zero(conn, page_conn):
     d = drink(p["data"], FANTA)
     assert codes(d) == ["no_price"] and d["primary"]["price_cents"] is None and d["primary"]["unit"] is None
     assert all(c["price"] is None for c in d["stores"]) and d["cheapest"] is None
-    row = dashboard.render(snap).split('id="price-checks"')[1].split("</section>")[0].split(FANTA)[1].split("</tr>")[0]
+    row = dashboard.render_activity(snap).split('id="price-checks"')[1].split("</section>")[0].split(FANTA)[1].split("</tr>")[0]
     assert "no price" in row.lower() and "$0.00" not in row
 
 
@@ -276,7 +276,7 @@ def test_missing_migrations_blank_only_their_part(conn, page_conn):
     assert d["runs"] is None and d["spend"] is None and d["lookups_missing"] is True
     assert d["missing"] == ["weekly checks", "lookup log"]
     assert drink(d, COKE)["primary"]["store"] == "Walmart"
-    section = dashboard.render(snap).split('id="price-checks"')[1].split("</section>")[0]
+    section = dashboard.render_activity(snap).split('id="price-checks"')[1].split("</section>")[0]
     assert "python -m vending.db migrate" in section and "Coca-Cola 20 oz" in section
 
 
@@ -285,7 +285,7 @@ def test_a_missing_sourcing_table_says_so_and_the_rest_still_shows(conn, page_co
     conn.execute("drop table sourcing_options")
     snap, p = panel(page_conn)
     assert p["ok"] and p["data"]["sourcing_missing"] is True and p["data"]["runs"] == []
-    assert p["data"]["missing"] == ["sourcing"] and "Sourcing table missing" in dashboard.render(snap)
+    assert p["data"]["missing"] == ["sourcing"] and "Sourcing table missing" in dashboard.render_activity(snap)
 
 
 # --- Integrity ----------------------------------------------------------------------------------
@@ -299,7 +299,7 @@ def test_nothing_about_a_selection_outside_our_assignment_is_read_or_shown(conn,
     lookup(conn, FANTA, "Costco", TUESDAY, cents=1888)
     snap, p = panel(page_conn)
     assert [x["sku"] for x in p["data"]["drinks"]] == [COKE]
-    text = dashboard.to_json(snap["price_check_panel"]) + dashboard.render(snap).split('id="price-checks"')[1].split("</section>")[0]
+    text = dashboard.to_json(snap["price_check_panel"]) + dashboard.render_activity(snap).split('id="price-checks"')[1].split("</section>")[0]
     assert FANTA not in text and "17.77" not in text and "18.88" not in text and f'"{OUTSIDE}"' not in text
 
 

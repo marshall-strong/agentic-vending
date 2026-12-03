@@ -69,7 +69,7 @@ def history(page_conn, now=NOW):
 
 
 def section(snap):
-    return dashboard.render(snap).split('id="plan-history"')[1].split("</section>")[0]
+    return dashboard.render_activity(snap).split('id="plan-history"')[1].split("</section>")[0]
 
 
 def week(data, day):
@@ -144,7 +144,8 @@ def test_each_change_shows_was_now_reason_request_cost_and_its_inputs(conn, open
     assert first_card["id"] == first and first_card["request"]["paid"] == "34.80"
     html = section(snap)
     assert f'href="#run-{second}"' in html and f'href="#steps-{second}"' in html
-    assert f'id="run-{second}"' in dashboard.render(snap) and f'id="steps-{second}"' in dashboard.render(snap)
+    act = dashboard.render_activity(snap)
+    assert f'id="run-{second}"' in act and f'id="steps-{second}"' in act
     assert "get_sales_history(slot=15)" in html and "units_sold_in_window 7" in html
     assert "database host" not in html and "9.95" not in html and "at most $45.00" in html and "paid $34.80" in html
 

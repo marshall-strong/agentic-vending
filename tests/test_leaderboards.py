@@ -56,7 +56,7 @@ def test_opening_assignment_and_eastern_week(conn, page_conn):
     assert (brand["available"], brand["sell_through"]) == (18, 33.3)
     assert "SAMPLE-OUTSIDE" not in dashboard.to_json(data) and "SAMPLE-FALL" not in dashboard.to_json(data)
     html = dashboard.render(snap)
-    assert html.index('id="closet"') < html.index('id="leaderboards"')
+    assert html.index('id="pricing"') < html.index('id="leaderboards"')
 
 
 def test_opening_messages_and_empty_state(conn, page_conn):
