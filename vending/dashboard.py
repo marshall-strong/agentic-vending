@@ -2130,12 +2130,17 @@ def machine_view(snap: dict) -> dict:
 
 
 def _attention_card(items: list[dict]) -> str:
-    """Needs attention, beside the machine while nothing is picked. Never cut short: the side scrolls first."""
-    bad = sum(1 for a in items if a["level"] == "bad")
-    warn = sum(1 for a in items if a["level"] == "warn")
-    badge = (_pill(_plural(bad, "problem"), "bad") if bad else _pill(_plural(warn, "check"), "warn") if warn
-             else _pill(_plural(len(items), "note"), "info") if items else _pill("all clear", "ok"))
-    return f'<div class="ops-card ops-attn" id="attention"><h3>Needs attention {badge}</h3>{_attention_html(items)}</div>'
+    """Keep every problem and check in view. Group informational notes under one control."""
+    checks = [a for a in items if a["level"] != "info"]
+    notes = [a for a in items if a["level"] == "info"]
+    bad = sum(a["level"] == "bad" for a in checks)
+    badge = (_pill(_plural(bad, "problem"), "bad") if bad else _pill(_plural(len(checks), "check"), "warn")
+             if checks else _pill("all clear", "ok"))
+    body = _attention_html(checks) if checks or not notes else ""
+    if notes:
+        body += (f'<details class="brief-notes" data-key="attention-notes"><summary>'
+                 f'{_plural(len(notes), "informational note")}</summary>{_attention_html(notes)}</details>')
+    return f'<section class="brief-attention" id="attention"><h2>Needs attention {badge}</h2>{body}</section>'
 
 
 def _pick(slot: str, inner: str, view: dict) -> str:
@@ -2242,17 +2247,14 @@ def _first_fill_lines(snap: dict) -> dict:
     return out
 
 
-def _cabinet_html(snap: dict, items: list[dict] | None = None) -> str:
-    """In the machine, as one screen: the machine's whole front on the left (`vending.machine_art`);
-    on the right, Needs attention and the plan's changes, or, once one of ours is picked, its shelf
-    close up and its facts. On a phone the front comes first and the close-up is a sheet."""
-    items = attention(snap) if items is None else items
+def _cabinet_html(snap: dict) -> str:
+    """The machine front and plan changes, with a close-up when a selection is picked."""
     plan = shown_plan(snap)
     now, sales, stock = snap["as_of"], snap["sales"], snap["stock"]
     view = machine_view(snap) if snap["ours"]["ok"] else {}
     face = {f"{r}{c}" for r in range(1, SHELVES + 1) for c in range(1, COLUMNS + 1)}
     shown = {s: v for s, v in view.items() if s in face}
-    home = f'<div class="ops-home">{_attention_card(items)}{_changes_html(snap, shown)}</div>'
+    home = f'<div class="ops-home">{_changes_html(snap, shown)}</div>'
     if not snap["ours"]["ok"]:
         return ('<section id="vm" class="vm" data-view="now"><h2>In the machine</h2>'
                 f'<div class="ops"><div class="ops-front">{_missing(snap["ours"])}</div>'
@@ -3143,7 +3145,7 @@ a.pill { text-decoration:none }
   padding:4px 12px; cursor:pointer }
 .seg button[aria-pressed="true"] { background:var(--accent); color:var(--surface) }
 .vm[data-view="now"] .v-next, .vm[data-view="next"] .v-now { display:none !important }
-/* In the machine, one screen: the front on the left; on the right Needs attention and the plan's changes,
+/* In the machine, one screen: the front on the left; on the right the plan's changes,
    or the picked selection close up. On a phone the front comes first and the close-up is a sheet. */
 .vm > h2 { margin-bottom:6px } .vm > h2 .vm-when { margin-left:auto; font-size:12px; font-weight:600; color:var(--muted) }
 .vm > h2 .vm-when + .seg { margin-left:0 }
@@ -3154,8 +3156,6 @@ a.pill { text-decoration:none }
 .ops-card h3 { display:flex; flex-wrap:wrap; align-items:center; gap:4px 6px; margin:0 0 6px; font-size:13px; color:var(--ink);
   text-transform:none; letter-spacing:0 }
 .ops-card h3 .hint { font-weight:400; font-size:11.5px; color:var(--muted) } .ops-jump { margin-left:auto; font-size:11.5px; font-weight:400 }
-.ops-attn .attention, .ops-attn div.attention.clear { margin:0 } .ops-attn .attention { gap:5px }
-.ops-attn .attention li { padding:6px 9px; gap:8px; font-size:12.5px } .ops-attn .attention .dot { width:18px; height:18px; font-size:11px }
 .ops-chg .changes { margin:0; gap:1px } .ops-chg .changes li { display:block }
 a.chg { display:grid; grid-template-columns:auto auto minmax(0, 1fr); gap:2px 6px; align-items:baseline; padding:3px 5px; border-radius:6px;
   color:var(--ink); text-decoration:none; font-size:12.5px }
@@ -3173,7 +3173,7 @@ a.chg .why { display:block; color:var(--muted); font-size:11.5px; overflow-wrap:
 @media (min-width:980px) {
   .ops { grid-template-columns:minmax(0, 1fr) minmax(340px, 37%) }
   .ops-side { position:sticky; top:8px; max-height:calc(100vh - 16px); overflow-y:auto; overscroll-behavior:contain }
-  .ops-attn { flex:none } .ops-chg { flex:0 1 auto; min-height:150px; overflow-y:auto }
+  .ops-chg { flex:0 1 auto; min-height:150px; overflow-y:auto }
   .vm[data-sel] .ops-home, .vm:not([data-js]):has(.sd:target) .ops-home,
   .vm:not([data-js]):has(.ma-shelf:target) .ops-home { display:none }
   .vm-panel { position:relative } .vm-panel .vm-ph .label { display:none }
@@ -3301,6 +3301,78 @@ footer .visitors { margin:4px 0 0; font-size:11px; opacity:.8 }
   .feed li { grid-template-columns:auto minmax(0, 1fr) } .feed .kind { display:none } }
 """
 
+STYLE += """
+/* Weekly overview and section index. All section controls use native details. */
+:root { --brief:#173e39; --brief-ink:#fafbf4; --brief-muted:#bfd4c9; --brief-line:#58756b;
+  --overview-paper:#f6f7f2; --overview-line:#d3dacf; --overview-ink:#21392e; --overview-muted:#526454 }
+@media (prefers-color-scheme:dark) {
+  :root { --brief:#16352f; --brief-ink:#eff8ec; --brief-muted:#bdd5c6; --brief-line:#49685d;
+    --overview-paper:#101713; --overview-line:#35453a; --overview-ink:#e6efe4; --overview-muted:#adbfad } }
+body:has(.week-brief) { background:var(--overview-paper) }
+body:has(.week-brief) main { max-width:1216px; padding:20px 24px 14px }
+body:has(.week-brief) .demo-banner { position:static; background:#fff1c6; border:0; border-bottom:1px solid #ddc786;
+  color:#50421e; padding:6px 16px; font-size:12px }
+@media (prefers-color-scheme:dark) {
+  body:has(.week-brief) .demo-banner { background:#3b311a; color:#ffdfa0; border-bottom-color:#69542a } }
+header.top:has(+ .brief-grid) { gap:8px 14px; margin:0 0 16px }
+header.top:has(+ .brief-grid) h1 { font-size:clamp(22px,2.2vw,29px); letter-spacing:-.04em; color:var(--overview-ink) }
+.brief-grid { display:grid; grid-template-columns:minmax(0,1.15fr) minmax(0,1fr); gap:14px; margin-bottom:12px }
+.brief-grid > section { margin:0; border-radius:14px; box-shadow:none }
+.week-brief { padding:18px 22px; color:var(--brief-ink); background:var(--brief); border:1px solid var(--brief-line);
+  display:flex; flex-direction:column; justify-content:space-between }
+.brief-head,.brief-run { display:flex; align-items:baseline; justify-content:space-between; flex-wrap:wrap; gap:4px 16px }
+.brief-head h2 { font:normal 30px/1.05 Georgia,serif; letter-spacing:-.035em }
+.brief-head > span,.week-brief small { color:var(--brief-muted); font-size:12px }
+.brief-metrics { display:grid; grid-template-columns:1fr 1.12fr; margin:20px 0 16px; gap:16px }
+.brief-metric { color:inherit; text-decoration:none; display:flex; flex-direction:column; align-items:flex-start; gap:4px; min-width:0 }
+.brief-metric + .brief-metric { border-left:1px solid var(--brief-line); padding-left:18px }
+.brief-label { text-transform:uppercase; font-size:10px; font-weight:700; letter-spacing:.11em; color:var(--brief-muted) }
+.brief-metric strong { font:600 clamp(21px,2.2vw,31px)/1.13 system-ui,sans-serif; letter-spacing:-.045em; overflow-wrap:anywhere }
+a.brief-metric .brief-label::after { content:" ↗"; color:var(--brief-muted) }
+a.brief-metric:hover strong,.brief-run:hover span:last-child { text-decoration:underline; text-underline-offset:4px }
+.brief-run { border-top:1px solid var(--brief-line); padding-top:12px; color:inherit; text-decoration:none;
+  justify-content:flex-start; font-size:13px; font-weight:600 }
+.brief-run::after { content:"→"; margin-left:auto; color:var(--brief-muted) }
+.brief-attention { padding:15px 18px; border-color:var(--overview-line) }
+.brief-attention h2 { justify-content:space-between; align-items:center; color:var(--overview-ink); font-size:17px }
+.brief-attention .attention { gap:0; margin:0 }
+.brief-attention .attention li { border:0; border-top:1px solid var(--line); background:transparent; border-radius:0;
+  padding:8px 0; font-size:12.5px; line-height:1.45 }
+.brief-attention .attention .dot { width:17px; height:17px; margin-top:1px; font-size:11px }
+.brief-notes { border-top:1px solid var(--line) }
+.brief-notes summary { padding:8px 0 0; color:var(--overview-muted); font-weight:600 }
+.brief-notes[open] summary { margin-bottom:8px }
+.brief-grid + .strip { box-shadow:none; border-color:var(--overview-line); margin:0 }
+.brief-grid + .strip .sc { padding:10px 12px }
+.detail-index { margin-top:22px }
+.detail-index > h2 { font:normal 24px/1.15 Georgia,serif; letter-spacing:-.035em; color:var(--overview-ink); margin:0 0 10px }
+.detail-group { background:var(--surface); border:1px solid var(--overview-line); border-radius:10px; margin:6px 0 }
+.detail-group > summary { list-style:none; display:grid; grid-template-columns:minmax(150px,.65fr) minmax(0,2fr) auto;
+  align-items:center; gap:12px; padding:13px 16px; color:var(--overview-ink); border-radius:inherit }
+.detail-group > summary::-webkit-details-marker { display:none }
+.detail-group > summary::after { content:"+"; font:normal 21px/1 system-ui,sans-serif; color:var(--overview-muted) }
+.detail-group[open] > summary::after { content:"−" }
+.detail-group > summary span { font-size:16px; font-weight:650; letter-spacing:-.015em }
+.detail-group > summary small { color:var(--overview-muted); font-size:12px }
+.detail-group > summary:hover { background:var(--overview-paper) }
+.detail-group > section { box-shadow:none; margin:0; border:0; border-radius:0; border-top:1px solid var(--overview-line) }
+.detail-group > section:last-child { border-radius:0 0 10px 10px }
+.detail-group :target { scroll-margin-top:10px }
+.brief-grid a:focus-visible,.detail-group > summary:focus-visible { outline:2px solid currentColor; outline-offset:2px }
+@media (max-width:819px) {
+  .brief-grid { grid-template-columns:minmax(0,1fr); gap:8px }
+  body:has(.week-brief) main { padding:12px }
+  .brief-grid + .strip .sc { padding:7px 9px }
+  .week-brief { padding:15px 16px }
+  .brief-head h2 { font-size:26px }
+  .brief-metrics { margin:16px 0 12px }
+  .brief-attention { padding:12px 14px }
+  .detail-group > summary { grid-template-columns:minmax(0,1fr) auto; gap:2px 8px }
+  .detail-group > summary small { grid-column:1 }
+  .detail-group > summary::after { grid-column:2; grid-row:1/3 }
+}
+"""
+
 STYLE += money_panel.STYLE   # the money panel's own rules (#48)
 STYLE += pricing_panel.STYLE   # the pricing panel's own rules
 STYLE += leaderboards.STYLE
@@ -3317,9 +3389,9 @@ SCRIPT = """(function () {
   var REFRESH = %d * 1000, FROZEN = %d, show = 'all', view = 'now', only = false, lastOk = Date.now(), failed = false;
   // The demo copy keeps its toggles under its own keys, so flipping one there never moves the live page's.
   var PFX = '%s';
-  // sel: the selection the close-up shows ('' shows Needs attention and the plan's changes instead);
+  // sel: the selection the close-up shows ('' shows the plan's changes instead);
   // sheet: whether it is open as a sheet (phones). Kept in memory, so a refresh keeps them and a new visit
-  // starts with Needs attention.
+  // starts with the plan changes.
   // opener: the id of what opened the close-up, so focus can go back to it even after a refresh
   // has replaced every element in <main>.
   var sel = '', sheet = false, opener = null;
@@ -3391,7 +3463,7 @@ SCRIPT = """(function () {
       b.setAttribute('aria-pressed', String(b.getAttribute('data-show') === show));
     });
     // The picked selection, kept across refreshes. One that isn't ours any more (the assignment
-    // changed) is dropped, and the side shows Needs attention again.
+    // changed) is dropped, and the side shows plan changes again.
     if (sel && !cellFor(sel)) { sel = ''; sheet = false; }
     if (sheet && !narrow()) sheet = false;
     document.querySelectorAll('.vm').forEach(function (v) {
@@ -3422,7 +3494,10 @@ SCRIPT = """(function () {
   }
   // Picking one of ours shows its shelf and facts beside the front; on a phone they slide up as a sheet.
   function choose(s, from) {
-    if (!cellFor(s)) return false;
+    var cell = cellFor(s);
+    if (!cell) return false;
+    var group = cell.closest('.detail-group');
+    if (group) group.open = true;
     sel = s; sheet = narrow(); opener = from && from.id ? from.id : opener;
     filter();
     var panel = document.querySelector('.vm-panel'), card = document.getElementById('sel-' + sel);
@@ -3483,6 +3558,9 @@ SCRIPT = """(function () {
       var first = document.querySelector('.vm .fm-shelf[data-n="' + s[1] + '"] .fc[data-sel]');
       return first ? choose(first.getAttribute('data-sel')) : false;
     }
+    var target = location.hash && document.getElementById(location.hash.slice(1));
+    var group = target && target.closest('.detail-group');
+    if (group && target.tagName !== 'SUMMARY') group.open = true;
     openSlot(location.hash.slice(1));
     return false;
   }
@@ -3549,6 +3627,16 @@ SCRIPT = """(function () {
       if (again) again.focus({preventScroll: true});
     }).catch(function () { failed = true; times(); });
   }
+  // Remember the viewer's section choices on a return visit. A direct link still reveals its group.
+  document.querySelectorAll('.detail-group').forEach(function (d) {
+    try { if (localStorage.getItem(PFX + d.getAttribute('data-key')) === '1') d.open = true; } catch (e) {}
+  });
+  document.addEventListener('toggle', function (e) {
+    var d = e.target;
+    if (d.classList && d.classList.contains('detail-group') && d.isConnected) {
+      save(PFX + d.getAttribute('data-key'), d.open ? '1' : '0');
+    }
+  }, true);
   filter(); times();
   // The browser scrolls to a #target after this runs: on a wide screen show the machine from its top
   // instead of wherever the facts happen to sit. Not in the one-column tablet layout: there the pick
@@ -3579,6 +3667,68 @@ def pickable(snap: dict, picked: str | None) -> str | None:
     """`picked` when it is one of our selections on the machine's face (the stored assignment), else None."""
     face = re.fullmatch(rf"[1-{SHELVES}][1-{COLUMNS}]", picked or "")
     return picked if face and picked in our_selections(snap) else None
+
+
+def _week_overview(snap: dict) -> str:
+    money = snap.get("money") or {}
+    ledger_data = money.get("data") or {}
+    pnl = ledger_data.get("pnl") or {}
+    profit = money_panel._usd(pnl["net"]) if pnl.get("net") is not None else "Unavailable"
+    money_note = "Since the ledger opened"
+    if money.get("ok") and not ledger_data.get("opened"):
+        profit, money_note = "Before opening", "Competition ledger"
+    elif pnl.get("units_sold") is not None:
+        money_note = f'{_plural(pnl["units_sold"], "unit")} sold in total'
+
+    cards = snap.get("report_cards") or {}
+    data = cards.get("data") or {}
+    weeks = data.get("weeks") or []
+    grade, period = "Unavailable", "Weekly report card"
+    if weeks:
+        card = weeks[0]
+        grade = _e(card["grade_text"])
+        period = f'{report_card._day(card["week"])} &ndash; {report_card._day(card["ends"])}'
+        if not card["final"] and card["grade"] != "opening":
+            period += " &middot; in progress"
+    elif cards.get("ok") and not data.get("opened"):
+        grade, period = "No grade yet", "Starts at the ledger opening"
+
+    def metric(label: str, value: str, detail: str, target: str, present: bool) -> str:
+        content = (f'<span class="brief-label">{label}</span><strong>{value}</strong>'
+                   f'<small>{detail}</small>')
+        if present:
+            return f'<a class="brief-metric" href="#{target}">{content}</a>'
+        return f'<div class="brief-metric">{content}</div>'
+
+    run = snap["status"]["latest_run"]
+    if run is None:
+        activity = "No live run yet" if snap.get("runs_since") is not None else "No run recorded yet"
+    else:
+        activity = f'Run #{int(run["id"])} &middot; '
+        activity += "probably died" if run.get("stale") else _e(run["status"])
+    upcoming = snap.get("next_scheduled_run") or {}
+    times = [(at, mode) for mode, at in upcoming.items() if isinstance(at, datetime)]
+    if times:
+        at, mode = min(times)
+        activity += f' &middot; next {"dry" if mode == "dry" else "live"} run {_time(at, "etday")}'
+    day = _eastern(snap["as_of"])
+    return (f'<section class="week-brief"><div class="brief-head"><h2>This week</h2>'
+            f'<span>{day:%a} {day.day} {day:%b %Y}</span></div><div class="brief-metrics">'
+            + metric("Profit since opening", profit, money_note, "money", bool(money))
+            + metric("Weekly report card", grade, period, "report-card", bool(cards))
+            + f'</div><a class="brief-run" href="#runs"><span class="brief-label">Latest run</span>'
+              f'<span>{activity}</span></a></section>')
+
+
+def _detail_group(key: str, title: str, panels: tuple[tuple[str, str], ...], *, opened: bool = False) -> str:
+    """An index row names only the panels present in this snapshot. Their original anchors stay intact."""
+    contents = [(name, html) for name, html in panels if html]
+    if not contents:
+        return ""
+    labels = " &middot; ".join(name for name, _ in contents)
+    return (f'<details class="detail-group" data-key="group-{key}"{" open" if opened else ""}>'
+            f'<summary id="group-{key}"><span>{title}</span><small>{labels}</small></summary>'
+            + "".join(html for _, html in contents) + "</details>")
 
 
 def render(snap: dict, refresh: int = REFRESH_SECONDS, json_href: str = "state.json",
@@ -3640,26 +3790,32 @@ def render(snap: dict, refresh: int = REFRESH_SECONDS, json_href: str = "state.j
     tracking = (f'<section id="tracking"><h2>Tracking check <span class="hint">our books, checked by the bridge'
                 f' &middot; newest first</span></h2>{tracking_daily.panel_html(snap["tracking"])}</section>'
                 if "tracking" in snap else "")
-    body = (head + _status_bar(snap, items, charts) + key_dates.html(snap.get("key_dates"))
-            + _cabinet_html(snap, items) + pricing + price_checks + money
-            + _development_html(snap.get("development_spend"), charts.get("spend")) + tracking
-            + _plan_section(snap) + history
-            + report + forecast + incidents
-            + '<div class="grid2">'
-            + f'<section id="runs"><h2>Runs <span class="hint">newest first &middot; chips are what each plan '
-              f'changed</span></h2>{_runs_html(snap["runs"], now, charts.get("run"))}</section>'
-            + f'<section id="calls"><h2>Tool calls <span class="hint">last {ACTIVITY_ROWS}</span></h2>'
-              f'{_activity_html(snap["activity"], snap["recent_calls"])}</section>'
-            + "</div>"
-            + '<div class="grid2">'
-            + f'<section id="requests"><h2>Requests</h2>'
-              f'{_requests_html(snap["purchase_requests"], snap["catalog_requests"], now)}</section>'
-            + f'<section id="closet"><h2>Back stock <span class="hint">the closet, from receipts</span></h2>'
+    runs = (f'<section id="runs"><h2>Runs <span class="hint">newest first &middot; chips are what each plan '
+            f'changed</span></h2>{_runs_html(snap["runs"], now, charts.get("run"))}</section>')
+    calls = (f'<section id="calls"><h2>Tool calls <span class="hint">last {ACTIVITY_ROWS}</span></h2>'
+             f'{_activity_html(snap["activity"], snap["recent_calls"])}</section>')
+    requests = (f'<section id="requests"><h2>Requests</h2>'
+                f'{_requests_html(snap["purchase_requests"], snap["catalog_requests"], now)}</section>')
+    closet = ('<section id="closet"><h2>Back stock <span class="hint">the closet, from receipts</span></h2>'
               + (f'<p class="charts"><a href="{_e(charts["products"])}">Every product we can order</a>, with our '
                  'sourcing and this back stock</p>' if "products" in charts else "")
-              + f'{_closet_html(snap["stock"])}</section>'
-            + "</div>"
-            + boards
+              + f'{_closet_html(snap["stock"])}</section>')
+    groups = [
+        _detail_group("money", "Money", (("Ledger", money), ("Development spend", _development_html(
+            snap.get("development_spend"), charts.get("spend"))), ("Tracking check", tracking))),
+        _detail_group("results", "Weekly results", (("Report card", report), ("Forecast vs actual", forecast),
+                                                   ("Product leaderboards", boards))),
+        _detail_group("stock", "Machine &amp; stock", (("In the machine", _cabinet_html(snap)),
+                                                      ("Back stock", closet)), opened=bool(picked)),
+        _detail_group("plan", "Restock &amp; pricing", (("Key dates", key_dates.html(snap.get("key_dates"))),
+                      ("Plan", _plan_section(snap)), ("Plan history", history), ("Pricing", pricing),
+                      ("Price checks", price_checks), ("Requests", requests))),
+        _detail_group("activity", "Agent activity", (("Incident log", incidents), ("Runs", runs),
+                                                    ("Tool calls", calls))),
+    ]
+    body = (head + '<div class="brief-grid">' + _week_overview(snap) + _attention_card(items) + '</div>'
+            + _status_bar(snap, items, charts) + '<div class="detail-index"><h2>Dashboard details</h2>'
+            + "".join(groups) + '</div>'
             + ('<footer>Made-up data from a fixed snapshot, shown with the live page\'s own code. Nothing here is '
                f'read from our database. The live page is <a href="{DEMO_LIVE_HREF}">{DEMO_LIVE_HREF}</a>.</footer>'
                if demo else

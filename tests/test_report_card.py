@@ -125,7 +125,7 @@ def test_a_plan_that_restocks_beats_the_baseline(conn, page_conn, opened):
     assert not current["final"] and current["grade"] == "no_plan"
 
     page = dashboard.render(snap)
-    assert page.index('id="plan"') < page.index('id="report-card"') < page.index('id="incidents"') < page.index('id="runs"')
+    assert page.index('id="group-results"') < page.index('id="report-card"') < page.index('id="incidents"') < page.index('id="runs"')
     assert "Beat the baseline" in page and "ahead by $5.26" in page and "Opening week: not graded" in page
     assert '"report_cards"' in dashboard.to_json(snap)
 
@@ -189,7 +189,7 @@ def _week_text(snap, week):
     card = next(c for c in snap["report_cards"]["data"]["weeks"] if c["week"] == week)
     page = dashboard.render(snap)
     # The report card's own section: the Runs panel shows each run's plan as it was stored.
-    section = page[page.index('id="report-card"'):page.index('id="incidents"')]
+    section = page.split('<section id="report-card">', 1)[1].split("</section>", 1)[0]
     return card, dashboard.to_json(card) + section
 
 

@@ -88,7 +88,7 @@ def test_a_fresh_database_says_no_check_has_run_and_when_the_first_is_due(page_c
     assert s["next_at"] == datetime(2026, 12, 15, 17, 0, tzinfo=timezone.utc)
     assert d["spend"]["week"] == 0 and d["spend"]["opened"] is False and d["spend"]["since_opening"] is None
     page = dashboard.render(snap)
-    section = page[page.index('id="price-checks"'):page.index('id="money"')]
+    section = page.split('<section id="price-checks">', 1)[1].split("</section>", 1)[0]
     assert "First due" in section and "Tue 15 Dec, 12:00 PM ET" in section and "No drinks" in section
 
 

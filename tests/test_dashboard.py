@@ -1393,7 +1393,7 @@ def test_the_sales_window_says_how_long_it_really_is():
     assert words(timedelta(seconds=30)) == "under a minute"
 
 
-# --- The ops layout: the status bar, the front beside Needs attention, and the close-up --------------
+# --- The ops layout: the status bar, the front beside the plan changes, and the close-up --------------
 
 def section(page: str, start: str, end: str) -> str:
     i = page.index(start)
@@ -1518,7 +1518,8 @@ def test_nothing_is_picked_until_a_viewer_picks_and_the_side_shows_attention_and
     page = dashboard.render(dashboard.snapshot(page_conn, MONDAY))
     assert '<section id="vm" class="vm" data-view="now">' in page              # no pick in the HTML
     side = section(page, '<div class="ops-side">', '<aside class="vm-panel"')
-    assert side.index('id="attention"') < side.index('id="plan-changes"')
+    assert page.index('id="attention"') < page.index('<nav class="strip"')
+    assert 'id="plan-changes"' in side
     # Picking from a plan-change row: the whole row is the link.
     row = section(side, '<a class="chg" id="chg-12" href="?sel=12#sel-12"', "</a>")
     assert 'data-sel="12"' in row and "fill 6 to 7" in row and "sells out" in row
@@ -1627,11 +1628,12 @@ def test_the_facts_say_where_each_number_comes_from(conn, page_conn, open_ledger
     assert "unknown: no receipt or count yet" in blank and "<b>No record yet</b>" in blank
 
 
-def test_without_an_assignment_attention_still_shows_beside_an_empty_machine(conn, page_conn):
+def test_without_an_assignment_attention_still_shows_above_an_empty_machine(conn, page_conn):
     conn.execute("delete from slot_assignment")
     page = dashboard.render(dashboard.snapshot(page_conn, MONDAY))
     vm = section(page, '<section id="vm"', "</section>")
-    assert 'id="attention"' in vm and "Which selections are ours isn&#x27;t known" in vm
+    warning = section(page, 'id="attention"', "</section>")
+    assert "Which selections are ours isn&#x27;t known" in warning
     assert '<nav class="fm"' not in vm and 'class="vm-panel"' not in vm
 
 
@@ -1663,7 +1665,7 @@ def test_the_page_says_next_restock_for_what_the_plan_does_and_friday_only_for_t
     assert "+3 at restock" in lane_html(page, "12") and "pulled at restock" in lane_html(page, "14")
     assert "<dt>Next restock</dt>" in page and "pulled at the next restock" in page
     # "Friday" is left only where it is the day: the cutoff and the order deadline, and the requests' visit type.
-    machine = page[page.index('<section id="vm"'):page.index('<section id="money"')]
+    machine = section(page, '<section id="vm"', "</section>")
     assert "Friday" not in re.sub(r"<[^>]+>", " ", machine).replace("free Friday visit", "")
     assert "Friday" not in dashboard._status_bar(snap)
 
@@ -1832,11 +1834,15 @@ def test_the_pricing_leaderboards_and_charts_sit_inside_the_layout(conn, page_co
     snap = dashboard.snapshot(page_conn, MONDAY)
     page = dashboard.render(snap, charts={"money": "/dashboard/money", "pnl": "/dashboard/pnl",
                                           "spend": "/dashboard/spend"})
-    # Status bar, the machine, then Pricing right after it, then Money; leaderboards after Back stock.
-    order = [page.index(anchor) for anchor in ('<nav class="strip"', '<section id="vm"', '<section id="pricing"',
-                                               '<section id="money"', '<section id="plan"', '<section id="closet"',
-                                               '<section id="leaderboards"', "<footer>")]
+    # The opening screen precedes the five expandable groups and their panels.
+    order = [page.index(anchor) for anchor in ('class="week-brief"', 'id="attention"', '<nav class="strip"',
+             'id="group-money"', '<section id="money"', 'id="group-results"', '<section id="report-card"',
+             'id="group-stock"', '<section id="vm"', '<section id="closet"', 'id="group-plan"',
+             '<section id="dates"', '<section id="plan"', '<section id="pricing"', 'id="group-activity"',
+             '<section id="runs"', '<section id="calls"', "<footer>")]
     assert order == sorted(order)
+    assert page.count('<details class="detail-group"') == 5
+    assert not re.search(r'<details class="detail-group"[^>]* open', page)
     head = page.split("</header>")[0]
     assert '<a class="chartlink" href="/dashboard/money">Money chart</a>' in head
     assert ('<p class="charts">Charts: <a href="/dashboard/money">Money by day</a> &middot; '

@@ -291,10 +291,10 @@ def test_the_snapshot_reads_our_records_for_the_checks(conn, page_conn, tmp_path
         ["done", "done", "done"]
     assert check(r["fill_request"], "fill_request")["text"] == "sent Sun 29 Nov, 20:00, pending"
     assert check(r["opening"], "slots_confirmed")["status"] == "waiting"
-    # It is in the JSON too, and the page draws it between the status bar and the machine.
+    # It is in the JSON too, and Restock & pricing includes the full calendar.
     assert '"key_dates"' in dashboard.to_json(snap)
     page = dashboard.render(snap)
-    assert page.index('aria-label="Status"') < page.index('id="dates"') < page.index('id="vm"')
+    assert page.index('aria-label="Status"') < page.index('id="group-plan"') < page.index('id="dates"')
 
 
 def test_a_missing_table_costs_only_the_checks(conn, page_conn, capsys):

@@ -153,7 +153,7 @@ def _main_html() -> str:
             "sales": {"ok": True, "data": {"as_of": None, "stale": False, "window_start": None, "slots": {}}},
             "stock": {"ok": True, "data": {"slots": {}, "closet": [], "warnings": []}},
             "counts": {"ok": True, "data": {}}, "products": {"ok": False, "why": "made up"}}
-    return f"<main>{dashboard._cabinet_html(snap, [])}</main>"
+    return f"<main>{dashboard._cabinet_html(snap)}</main>"
 
 
 def run_script(tmp_path, checks: str, width: int = 1280, hash: str = "") -> None:
