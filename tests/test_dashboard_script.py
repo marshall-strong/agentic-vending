@@ -250,7 +250,7 @@ def test_an_outage_swaps_only_the_sync_line_and_an_unmarked_error_keeps_the_rest
     at = NOW
     seed = dashboard._alerts_html([
         {"kind": "sync_failed", "at": at, "text": "`sync_history` exit 3"},
-        {"kind": "run_failed", "at": at, "text": "Run #9 failed. See Runs below."},
+        {"kind": "run_failed", "at": at, "text": "Run #9 failed. See Runs on the Activity & audit page."},
         {"kind": "tracking_outside", "at": at,
          "text": "The bridge's tracking check said cash outside"}])
     failing = dashboard.outage_page(

@@ -466,19 +466,16 @@ def _row(r: dict, since: datetime, until: datetime) -> str:
             f'{why}</div>')
 
 
-def html(panel: dict, ours: dict) -> str:
-    """The whole section: the panel's rows, or why there are none."""
-    head = ('<section id="pricing"><h2>Pricing <span class="hint">our selections &middot; shelf price from the '
-            'latest poll &middot; floor and legality from the pricing gate</span></h2>')
+def body_html(panel: dict, ours: dict) -> str:
+    """The inner HTML of the pricing panel (without the outer `<section>` and `<h2>`)."""
     if not ours.get("ok"):
-        return head + f'<p class="empty">No slot assignment is stored, so nothing is priced: {_e(ours.get("why"))}</p></section>'
+        return f'<p class="empty">No slot assignment is stored, so nothing is priced: {_e(ours.get("why"))}</p>'
     if not panel.get("ok"):
-        return head + f'<p class="empty">Not available: {_e(panel.get("why"))}</p></section>'
+        return f'<p class="empty">Not available: {_e(panel.get("why"))}</p>'
     d = panel["data"]
     rows = d["rows"]
     if not any(r["price"] or r["unit_cost"] or r["next"] or r["history"]["points"] for r in rows):
-        return (head + '<p class="empty">Nothing to price yet: no polls, receipts, sourcing or plan for our '
-                'selections.</p></section>')
+        return '<p class="empty">Nothing to price yet: no polls, receipts, sourcing or plan for our selections.</p>'
     illegal = sum(1 for r in rows if r["legal"] is False)
     planned = sum(1 for r in rows if r["next"] and r["next"]["legal"] is False)
     flags = ([f'{illegal} shelf price{"" if illegal == 1 else "s"} not legal'] if illegal else []) + (
@@ -497,7 +494,43 @@ def html(panel: dict, ours: dict) -> str:
               '<div>Unit cost</div><div>Floor</div><div>Margin</div><div>Sold</div><div>Plan</div>'
               f'<div>Last {_e(d["history_days"])} days</div></div>')
     body = "".join(_row(r, d["since"], d["until"]) for r in rows)
-    return head + lede + f'<div class="pr-table">{header}{body}</div></section>'
+    return lede + f'<div class="pr-table">{header}{body}</div>'
+
+
+def summary_meta(panel: dict, ours: dict) -> tuple[str, bool]:
+    """(summary HTML badges, has_problem) for a collapsed Pricing drawer."""
+    if not ours.get("ok") or not panel.get("ok"):
+        return '<span class="pill muted">unavailable</span>', False
+    rows = panel["data"]["rows"]
+    priced = [Decimal(r["price"]) for r in rows if r["price"] is not None]
+    if not priced and not any(r["unit_cost"] or r["next"] for r in rows):
+        return '<span class="hint">no prices yet</span>', False
+    illegal = sum(1 for r in rows if r["legal"] is False or (r["next"] and r["next"]["legal"] is False))
+    changes = sum(1 for r in rows if r["next"] is not None)
+    unknown = sum(1 for r in rows if (r["price"] is not None and r["legal"] is None)
+                  or (r["next"] and r["next"].get("legal") is None))
+    bits = []
+    if illegal:
+        bits.append(f'<span class="pill bad">{illegal} not legal</span>')
+    elif unknown:
+        bits.append(f'<span class="pill muted">{unknown} not checked</span>')
+    else:
+        bits.append('<span class="pill ok">all legal</span>')
+    info = [f'{len(rows)} slots']
+    if priced:
+        lo, hi = min(priced), max(priced)
+        info.append(f'${lo:.2f}&ndash;${hi:.2f}' if lo != hi else f'${lo:.2f}')
+    if changes:
+        info.append(f'{changes} price change{"" if changes == 1 else "s"} planned')
+    bits.append(f'<span class="hint">{" &middot; ".join(info)}</span>')
+    return " ".join(bits), bool(illegal)
+
+
+def html(panel: dict, ours: dict) -> str:
+    """The whole section: the panel's rows, or why there are none."""
+    head = ('<section id="pricing"><h2>Pricing <span class="hint">our selections &middot; shelf price from the '
+            'latest poll &middot; floor and legality from the pricing gate</span></h2>')
+    return head + body_html(panel, ours) + "</section>"
 
 
 STYLE = """

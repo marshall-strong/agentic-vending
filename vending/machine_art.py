@@ -964,7 +964,7 @@ def front_cell(lane: Lane) -> str:
     wild = f'<span class="fc-w" title="{WILD_TITLE}">W</span>' if lane.wildcard else ""
     return (f'<a class="{classes}" id="fc-{_e(lane.slot)}" href="{pick_href(lane.slot)}" data-sel="{_e(lane.slot)}" '
             f'aria-label="{_e(lane.aria())} Opens its close-up.">'
-            f'<span class="fc-top"><span class="fc-n">{_e(lane.slot)}</span>{wild}{_front_marks(lane)}</span>'
+            f'<span class="fc-top"><span class="fc-n">{_e(lane.slot)}</span><span class="fc-owner">Ours</span>{wild}{_front_marks(lane)}</span>'
             f'<span class="fc-mid">{_front_art(lane, after_item, after_units)}<span class="fc-st">{counts}{price}'
             f'</span></span>{names}{bar}</a>')
 
@@ -1203,7 +1203,7 @@ a.fc:hover { border-color:#7d8896; background:#1c2635 } a.fc:focus-visible { out
 .fc-st { display:flex; flex-direction:column; gap:1px; min-width:0 }
 .fc-ct { font-size:10px; color:#9aa5b5; line-height:1.1; white-space:nowrap } .fc-ct b { font-size:15px; font-weight:800; color:#fff }
 .fc-ct small { font-size:10px } .fc-ct b.zero { color:#ff8d85 } .fc-ct b.unk { color:#f3bb52 }
-.vm[data-view="next"] .fc-ct b { color:#7ff0c4 }
+.vm:is([data-view="next"], :has(.vm-static input:checked)) .fc-ct b { color:#7ff0c4 }
 .fc-pr { font:700 11px/1.2 Arial, sans-serif; color:#f4f3ee; white-space:nowrap } .fc-pr.unk { color:#f3bb52 }
 .fc-pr b.up { color:#7ff0c4 }
 .fc-nm { font-size:10.5px; color:#c5cedb; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; line-height:1.2 }
@@ -1244,15 +1244,15 @@ article.ma-lane:not(.ma-notours) { cursor:pointer }
 .ma-price s { color:#ff9187 } .ma-price b { color:#7ff0c4 }
 .ma-why { margin:4px 0 0; font-size:11px; color:#d7dee8; font-style:italic; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
 .ma-plan { display:inline-block; margin-top:5px; font-size:11px; color:#9cc3ff }
-.vm[data-view="next"] .ma-changed .ma-meta { box-shadow:inset 0 3px 0 #6ea8ff }
+.vm:is([data-view="next"], :has(.vm-static input:checked)) .ma-changed .ma-meta { box-shadow:inset 0 3px 0 #6ea8ff }
 .ma-ghost, .ma-unk { stroke-width:1.4; transition:opacity .35s }
 .ma-ghost { fill:none; stroke:rgba(200,222,245,.62); stroke-dasharray:3 3 }
 .ma-unk { fill:url(#ma-hatch); stroke:#f3bb52 }
 .ma-fill { opacity:0; transform:translateY(-22px); transition:opacity .35s calc(var(--i) * 110ms),
   transform .55s cubic-bezier(.2, .9, .3, 1.15) calc(var(--i) * 110ms) }
 .ma-out { transition:opacity .35s }
-.vm[data-view="next"] .ma-fill { opacity:1; transform:none }
-.vm[data-view="next"] .ma-go, .vm[data-view="next"] .ma-out { opacity:0 }
+.vm:is([data-view="next"], :has(.vm-static input:checked)) .ma-fill { opacity:1; transform:none }
+.vm:is([data-view="next"], :has(.vm-static input:checked)) .ma-go, .vm:is([data-view="next"], :has(.vm-static input:checked)) .ma-out { opacity:0 }
 /* The picked selection's facts: where each number comes from. */
 .sd { display:none; margin-top:8px; padding:8px 10px; background:var(--surface); border:1px solid var(--line); border-radius:10px;
   outline:none }
@@ -1283,5 +1283,43 @@ article.ma-lane:not(.ma-notours) { cursor:pointer }
   .fc-mk { font-size:8px; padding:1px 3px } .fc-mk + .fc-mk { display:none }
   .fc-no .fc-t { display:none } .fc-no .fc-n { font-size:10px }
   .sd-g { grid-template-columns:minmax(0, 1fr) } }
+/* The cabinet stays graphite. Lit faces mark the assigned selections in either theme. */
+.fm { --face:#f2f7f4; --ink-face:#172e2b; --soft-face:#49605a; --accent-face:#137b64;
+  --track:#d2dfd8; --alert-face:#a42d32; --warn-face:#815400;
+  padding:9px; gap:9px; background:#202b30; border-radius:12px; box-shadow:inset 0 0 0 3px #344349 }
+.fm-shelf { grid-template-columns:minmax(0,1fr); gap:3px }
+.fm-sh { order:-1; flex-direction:row; justify-content:flex-start; align-items:baseline; gap:8px;
+  background:transparent; border:0; padding:2px 5px }
+.fm-sh b { letter-spacing:.06em; text-transform:uppercase }
+.fm-row { padding:4px 4px 2px; gap:4px; border-radius:5px; background:#172025; border-bottom:3px solid #58686c }
+a.fc { background:var(--face); color:var(--ink-face); padding:5px; gap:3px; border-color:transparent }
+a.fc:hover { background:var(--face); border-color:var(--accent-face) }
+a.fc-wild { border-color:#ae8322 }
+.fc-top { flex-wrap:wrap }
+a.fc .fc-n { background:var(--ink-face); color:var(--face); border:0; padding:3px }
+.fc-owner { font-size:9px; font-weight:700; color:var(--soft-face) }
+.fc-mid { flex:1; justify-content:center }
+.fc-nm, .fc-ct { color:var(--soft-face) }
+.fc-ct b, .fc-pr { color:var(--ink-face) }
+.fc-ct b.zero { color:var(--alert-face) }
+.fc-ct b.unk, .fc-pr.unk { color:var(--warn-face) }
+.vm:is([data-view="next"], :has(.vm-static input:checked)) .fc-ct b, .fc-pr b.up { color:var(--accent-face) }
+.fc-g:not(.unk):not(.open) { background:var(--track) }
+.fc-g.open { box-shadow:inset 0 0 0 1px var(--soft-face) }
+.fc-g i { background:var(--accent-face) }
+.fc-no { background:#202a2e; border:0; color:#a0afb0 }
+.fc-no .fc-n { color:#a0afb0 }
+@media (prefers-color-scheme:dark) {
+  .fm { --face:#304644; --ink-face:#f1faf6; --soft-face:#c5d8d0; --accent-face:#74ddbb;
+    --track:#506866; --alert-face:#ffaca5; --warn-face:#f3ca78 }
+}
+@media (max-width:819px) {
+  .fm { padding:4px; gap:5px }
+  .fm-row { gap:2px; padding:2px }
+  a.fc { padding:3px 2px }
+  .fc-top { justify-content:center }
+  .fc-no .fc-t { display:block; font-size:8px; text-transform:none }
+  .fc-mk + .fc-mk { display:inline }
+}
 @media (prefers-reduced-motion:reduce) { .ma-fill, .ma-ghost, .ma-unk, .ma-out, .ma-lane { transition:none !important } }
 """

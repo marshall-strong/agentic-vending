@@ -837,13 +837,21 @@ def cards_html(panel: dict) -> str:
                 'the first full week (Saturday to Friday, Eastern) after the first fill.</p>')
     if data.get("assignment_missing"):
         return '<p class="empty">Slot assignment unavailable, so no week can be scored.</p>'
-    out = ['<p class="sub lede">Each week (Saturday to Friday, Eastern) scores the plan its visit loaded, '
-           "matched through the purchase request, with the week replayer's scoring, against the baseline: restock "
-           "each slot to last week's sales at last week's price. A failed hard check fails the week, whatever it "
-           "earned. Sold out is estimated: the model's rail ran empty, so demand may have been higher. Unsold "
-           "units keep their cost.</p>"]
-    for card in data["weeks"]:
-        out.append(_card_html(card))
+    weeks = data["weeks"]
+    out = []
+    if weeks:
+        out.append(_card_html(weeks[0]))
+    if len(weeks) > 1:
+        older = "".join(_card_html(card) for card in weeks[1:])
+        n = len(weeks) - 1
+        out.append(f'<details class="more" data-key="more-report-cards"><summary>'
+                   f'{n} older week{"" if n == 1 else "s"}</summary>{older}</details>')
+    out.append('<details class="more rc-how" data-key="rc-how"><summary>How weeks are scored</summary>'
+               '<p class="sub lede">Each week (Saturday to Friday, Eastern) scores the plan its visit loaded, '
+               "matched through the purchase request, with the week replayer's scoring, against the baseline: restock "
+               "each slot to last week's sales at last week's price. A failed hard check fails the week, whatever it "
+               "earned. Sold out is estimated: the model's rail ran empty, so demand may have been higher. Unsold "
+               "units keep their cost.</p></details>")
     return "".join(out)
 
 
@@ -871,9 +879,9 @@ def _card_html(card: dict) -> str:
     if card["outcome"] is not None:
         rows = (f'<tr><th scope="row">The plan</th>{_figures(card["outcome"])}</tr>'
                 f'<tr><th scope="row">Baseline</th>{_figures(card["baseline"])}</tr>')
-        table = ('<table class="rc-outcome"><thead><tr><th scope="col">All scored slots</th><th scope="col">Sold</th>'
+        table = ('<div class="rc-wrap"><table class="rc-outcome"><thead><tr><th scope="col">All scored slots</th><th scope="col">Sold</th>'
                  '<th scope="col">Sold out (estimated)</th><th scope="col">Unsold</th><th scope="col">Margin</th></tr></thead>'
-                 f'<tbody>{rows}</tbody></table>')
+                 f'<tbody>{rows}</tbody></table></div>')
     comparison = ""
     cmp = card["comparison"]
     if cmp is not None:
@@ -935,10 +943,12 @@ STYLE = """
 .rc-checks, .rc-notes { list-style:none; margin:6px 0; padding:0; font-size:13px }
 .rc-checks li, .rc-notes li { margin:3px 0; overflow-wrap:anywhere }
 .rc-notes li { color:var(--muted) }
-.rc-outcome { border-collapse:collapse; font-variant-numeric:tabular-nums; font-size:13px; margin:6px 0 }
-.rc-outcome th, .rc-outcome td { padding:4px 10px 4px 0; text-align:right; border-bottom:1px solid var(--line) }
+.rc-wrap { overflow-x:auto }
+.rc-outcome { border-collapse:collapse; font-variant-numeric:tabular-nums; font-size:13px; margin:6px 0; width:100% }
+.rc-outcome th, .rc-outcome td { padding:4px 8px 4px 0; text-align:right; border-bottom:1px solid var(--line) }
 .rc-outcome th:first-child { text-align:left }
 .rc-outcome thead { color:var(--muted); font-size:11px }
+.rc-how p { margin:6px 0 0 }
 .incidents-wrap { overflow-x:auto }
 .incidents { width:100%; border-collapse:collapse; font-size:13px }
 .incidents th, .incidents td { padding:5px 6px; border-bottom:1px solid var(--line); text-align:left; vertical-align:top }

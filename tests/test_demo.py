@@ -143,14 +143,20 @@ def test_the_page_says_it_is_made_up_and_never_refreshes(no_database):
 
 def test_the_page_draws_every_panel_from_the_snapshots_own_selections(no_database):
     page = pages.respond("/dashboard/demo/").body                 # a trailing slash is the same page
+    activity_reply = pages.respond("/dashboard/demo/activity")
+    assert (activity_reply.status, activity_reply.content_type) == (200, pages.HTML)
+    activity_page = activity_reply.body
     snap = demo.load()
     assert drawn(page) == list(snap["ours"]["data"]) and page.count('class="ma-lane ma-notours"') == 20
-    for anchor in ('id="money"', 'id="plan"', 'id="runs"', 'id="calls"', 'id="requests"', 'id="closet"'):
+    for anchor in ('id="attention"', 'id="money"', 'id="report-card"', 'id="vm"', 'id="plan"', 'id="pricing"', 'id="leaderboards"'):
         assert anchor in page, anchor
+    for anchor in ('id="runs"', 'id="calls"', 'id="requests"', 'id="incidents"', 'id="closet"'):
+        assert anchor in activity_page, anchor
     assert "Opening" in page or "opening" in page
-    assert "How it decided" in page and "pr-001" in page and "pr-002" in page and "GORGIE Electrolyte Water" in page
+    assert "How it decided" in activity_page and "pr-001" in activity_page and "pr-002" in activity_page and "GORGIE Electrolyte Water" in activity_page
     assert "COCA-ORIGINAL-20BOT" in page and "from the next restock" in page and "6 of 20 slots changed" in page
     assert "Our slots" not in page and "vmc1" not in page
+    assert "Our slots" not in activity_page and "vmc1" not in activity_page
 
 
 def test_the_viewers_clock_cannot_move_the_pages_times():
@@ -236,7 +242,7 @@ def signed_in(port: int) -> dict:
 
 def test_signed_out_requests_never_reach_the_loader(site):
     port, loaded = site
-    for path in ("/dashboard/demo", "/dashboard/demo/", "/dashboard/demo?x=1"):
+    for path in ("/dashboard/demo", "/dashboard/demo/", "/dashboard/demo?x=1", "/dashboard/demo/activity"):
         status, headers, _ = ask(port, "GET", path)
         assert status == 303 and headers["Location"].startswith("/login?next=/dashboard/demo"), path
     status, _, body = ask(port, "GET", "/dashboard/demo/state.json")
@@ -263,13 +269,15 @@ def test_signed_in_the_demo_opens_and_is_not_counted_as_a_visit(site, events):  
     drain(events)                                              # the two sign-ins are counted, as they should be
     status, answer, body = ask(port, "GET", "/dashboard/demo", headers=headers)
     assert status == 200 and BANNER in body.decode() and "script-src 'unsafe-inline'" in answer["Content-Security-Policy"]
+    status, answer, body = ask(port, "GET", "/dashboard/demo/activity", headers=headers)
+    assert status == 200 and BANNER in body.decode() and "script-src 'unsafe-inline'" in answer["Content-Security-Policy"]
     status, answer, body = ask(port, "GET", "/dashboard/demo/state.json", headers=headers)
     assert status == 200 and json.loads(body)["demo"] is True
     # No visit, and no browser cookie handed out for looking at it.
     assert events.empty() and "Set-Cookie" not in answer
     status, answer, _ = ask(port, "GET", "/dashboard/demo", headers={"Cookie": headers["Cookie"].split(";")[0]})
     assert status == 200 and "Set-Cookie" not in answer and events.empty()
-    assert len(loaded) == 3
+    assert len(loaded) == 4
     assert "/dashboard/demo" not in visits.PAGES and not visits.view("/dashboard/demo", BROWSER)
     assert events.empty()
 

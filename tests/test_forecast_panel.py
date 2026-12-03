@@ -50,8 +50,8 @@ def test_a_week_compares_the_recorded_rate_with_what_sold(conn, page_conn, opene
     others = [r for r in week["rows"] if r["slot"] != slot]
     assert len(others) == len(opened) - 1 and all(r["note"] == "no rate recorded for this slot" for r in others)
     assert by_week["2026-11-28"]["status"] == "opening" and by_week["2026-12-12"]["status"] == "no_plan"
-    page = dashboard.render(snap)
-    assert page.index('id="report-card"') < page.index('id="forecast"') < page.index('id="incidents"')
+    page = dashboard.render_activity(snap)
+    assert page.index('id="incidents"') < page.index('id="forecast"')
     assert "Forecast vs actual" in page and "Mean |diff| / slot" in page and f"<code>{SKU}</code>" in page
     assert '"forecast"' in dashboard.to_json(snap)
 
@@ -66,7 +66,7 @@ def test_a_plan_without_a_forecast_says_so(conn, page_conn, opened):  # noqa: F8
     snap, by_week = weeks(page_conn)
     week = by_week["2026-12-05"]
     assert week["status"] == "no_forecast" and week["rows"] == [] and week["summary"] is None
-    assert "No forecast recorded" in dashboard.render(snap)
+    assert "No forecast recorded" in dashboard.render_activity(snap)
 
 
 def test_a_swapped_slot_is_shown_but_not_compared(conn, page_conn, opened):  # noqa: F811

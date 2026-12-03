@@ -146,9 +146,10 @@ def test_the_runs_panel_and_the_status_bar_link_to_the_run(conn, page_conn, monk
     open_books(conn)
     run = run_at(conn, NOW - timedelta(minutes=2))
     snap = dashboard.snapshot(page_conn, NOW, public=True)
-    page = dashboard.render(snap, charts={"run": run_page.ROUTE})
-    assert page.count(f'href="{run_page.ROUTE}{run}"') == 2
-    assert f"Follow run #{run} live" in page and "Follow this run live" in page
+    page = dashboard.render(snap, charts={"run": run_page.ROUTE})               # the status bar
+    activity = dashboard.render_activity(snap, charts={"run": run_page.ROUTE})  # the Runs panel
+    assert page.count(f'href="{run_page.ROUTE}{run}"') == 1 and f"Follow run #{run} live" in page
+    assert f'href="{run_page.ROUTE}{run}"' in activity and "Follow this run live" in activity
     assert f'href="{run_page.ROUTE}{run}"' not in dashboard.render(snap)       # no server, no link
 
 

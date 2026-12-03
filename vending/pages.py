@@ -84,13 +84,15 @@ from vending import run_page
 from vending.slots import DEVICE_ID, SlotsNotRecorded, our_slots
 
 READER = "READONLY_DATABASE_URL"
-DASHBOARD, STATE, EXPLORER = "/dashboard", "/dashboard/state.json", "/db"
+DASHBOARD, ACTIVITY, STATE, EXPLORER = "/dashboard", "/dashboard/activity", "/dashboard/state.json", "/db"
 MONEY_CHART, PNL, SPEND = "/dashboard/money", "/dashboard/pnl", "/dashboard/spend"
 PRODUCTS = products_page.ROUTE
-# Where the dashboard links to each chart and to the Products page (`dashboard.render`'s `charts`).
-CHARTS = {"money": MONEY_CHART, "pnl": PNL, "spend": SPEND, "products": PRODUCTS, "run": run_page.ROUTE}
-TITLES = {DASHBOARD: "Agent dashboard", STATE: "Agent dashboard", EXPLORER: "DB explorer",
-          MONEY_CHART: "Money chart", PNL: "Weekly P&L", SPEND: "Development spend", PRODUCTS: products_page.TITLE}
+# Where the dashboard links to each chart and sibling page (`dashboard.render`'s `charts`).
+CHARTS = {"money": MONEY_CHART, "pnl": PNL, "spend": SPEND, "products": PRODUCTS, "run": run_page.ROUTE,
+          "overview": DASHBOARD, "activity": ACTIVITY}
+TITLES = {DASHBOARD: "Agent dashboard", ACTIVITY: "Activity & audit", STATE: "Agent dashboard",
+          EXPLORER: "DB explorer", MONEY_CHART: "Money chart", PNL: "Weekly P&L", SPEND: "Development spend",
+          PRODUCTS: products_page.TITLE}
 MAX_CONNECTIONS = 2
 # Seconds a request waits for one of those connections before it is told the page is busy.
 WAIT_SECONDS = 5
@@ -397,7 +399,7 @@ def _problem(path: str, status: int, text: str, syncs: dict | None = None,
     outage of that kind, and carries neither the marker nor the banner."""
     if path == STATE:
         return Reply(status, JSON, dashboard.to_json({"error": text, "alerts": dashboard.outage_alerts(syncs)}))
-    if path == DASHBOARD:
+    if path in (DASHBOARD, ACTIVITY):
         return Reply(status, HTML, dashboard.outage_page(text, dashboard.outage_alerts(syncs), outage))
     return Reply(status, HTML, _notice(TITLES[path], text))
 
@@ -608,7 +610,7 @@ def respond(target: str, syncs: dict | None = None) -> Reply | None:
     """
     parts = urlsplit(target)
     path = parts.path.rstrip("/")
-    if path in (demo.DEMO, demo.DEMO_STATE):
+    if path in (demo.DEMO, demo.DEMO_ACTIVITY, demo.DEMO_STATE):
         # The made-up copy: read from a file, never from the database, so it comes before every
         # database check and nothing below it can run for it.
         return _demo(path)
@@ -688,10 +690,13 @@ def respond(target: str, syncs: dict | None = None) -> Reply | None:
         return _problem(path, 500, BROKEN)
     if path == STATE:
         return Reply(200, JSON, dashboard.to_json(snap))
+    dash_nav = (("Home", "/"), ("Products", PRODUCTS), ("Database", EXPLORER), ("Weekly P&L", PNL),
+                ("Dev spend", SPEND), ("Demo copy", demo.DEMO))
+    if path == ACTIVITY:
+        page = dashboard.render_activity(snap, json_href=STATE, charts=CHARTS, nav=dash_nav)
+        return Reply(200, HTML, page, CSP_DASHBOARD)
     picked = parse_qs(urlsplit(target).query).get("sel", [None])[0]    # checked against our slots by render
-    page = dashboard.render(snap, json_href=STATE, charts=CHARTS,
-                            nav=(("Home", "/"), ("Products", PRODUCTS), ("Database", EXPLORER), ("Weekly P&L", PNL),
-                                 ("Dev spend", SPEND), ("Demo copy", demo.DEMO)), picked=picked)
+    page = dashboard.render(snap, json_href=STATE, charts=CHARTS, nav=dash_nav, picked=picked)
     return Reply(200, HTML, page, CSP_DASHBOARD)
 
 
@@ -763,10 +768,12 @@ def _products_demo() -> Reply:
 
 
 def _demo(path: str) -> Reply:
-    """The demo page or its JSON. Opens no connection. Never raises, and puts no error text in a reply."""
+    """The demo page, its Activity & audit page, or its JSON. Opens no connection. Never raises, and puts no error text in a reply."""
     try:
         if path == demo.DEMO_STATE:
             return Reply(200, JSON, demo.state_json())
+        if path == demo.DEMO_ACTIVITY:
+            return Reply(200, HTML, demo.activity_page(), CSP_DASHBOARD)
         return Reply(200, HTML, demo.page(), CSP_DASHBOARD)
     except Exception as error:  # noqa: BLE001 - a page answers, whatever happened
         _log(type(error).__name__, f"{path}: {type(error).__name__}: {error}")

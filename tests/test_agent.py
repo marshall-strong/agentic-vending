@@ -672,7 +672,7 @@ def test_the_dashboard_shows_how_each_run_decided(connect, conn):
     snap = dashboard.snapshot(conn)
     run = snap["runs"]["data"][0]
     assert [s["kind"] for s in run["steps"]] == ["tool_result", "thinking", "tool_call", "tool_result", "text"]
-    page = dashboard.render(snap)
+    page = dashboard.render_activity(snap)   # Runs live on the Activity & audit page
     assert "How it decided: 2 turns, 1 tool call" in page
     assert "Look at &lt;the&gt; machine &amp; sales." in page and "Called <b>get_machine_state</b>" in page
 

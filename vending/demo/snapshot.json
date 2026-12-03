@@ -6184,7 +6184,7 @@
  "attention": [
   {
    "level": "warn",
-   "text": "Tool calls in the last 24 hours: 1 refused and 1 failed. See Tool calls below."
+   "text": "Tool calls in the last 24 hours: 1 refused and 1 failed. See Tool calls on the Activity & audit page."
   },
   {
    "level": "warn",

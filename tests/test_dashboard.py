@@ -174,7 +174,8 @@ def test_status_and_activity(conn, page_conn, open_ledger):
     assert snap["attention"][0]["level"] == "bad" and "probably died" in snap["attention"][0]["text"]
     assert any("1 refused" in a["text"] for a in snap["attention"])
     page = dashboard.render(snap)
-    assert 'class="write refused problem"' in page and "writes allowed" in page
+    activity_page = dashboard.render_activity(snap)
+    assert "writes allowed" in page and 'class="write refused problem"' in activity_page
     assert "probably died" in status_cells(snap)[0]       # the Agent cell says so
 
 
@@ -393,9 +394,9 @@ def test_live_dashboard_uses_opening_for_calls_purchases_and_stock(conn, page_co
     dry = conn.execute("select max(id) from agent_runs where mode = 'dry-run'").fetchone()[0]
     agent_runs.step(conn, dry, 1, "thinking", "TEST-STEP")
     snap = dashboard.snapshot(page_conn, now)
-    page, body = dashboard.render(snap), dashboard.to_json(snap)
+    page, activity_page, body = dashboard.render(snap), dashboard.render_activity(snap), dashboard.to_json(snap)
     for marker in ("TEST-DRINK", "81.19", "test-receipt", "test-rejection", "TEST-CALL", "TEST-STEP"):
-        assert marker not in page and marker not in body
+        assert marker not in page and marker not in activity_page and marker not in body
     assert snap["sales"]["data"]["slots"]["15"]["price"] == "2.65"
     assert snap["catalog_counts"]["data"]["by_status"]["approved"] == 1
     assert {r["tool"] for r in snap["activity"]["data"]} >= {
@@ -403,14 +404,14 @@ def test_live_dashboard_uses_opening_for_calls_purchases_and_stock(conn, page_co
     }
     assert snap["recent_calls"]["data"]["failed"] == 0
     assert not any("was rejected" in item["text"] for item in snap["attention"])
-    assert "day-one-pending" in page and "REAL-CATALOG-APPROVAL" in page
+    assert "day-one-pending" in activity_page and "REAL-CATALOG-APPROVAL" in activity_page
     # Once the opening has passed, a live run from before it is a test run too (#272): hidden and counted.
     assert [r["id"] for r in snap["runs"]["data"]] == ([live] if opened else [live, early_live])
     assert ("LIVE-CALL" in body) is opened and "LIVE-STEP" in body
     assert ("LIVE-DRINK" in page) is opened and ("day-one-receipt" in body) is opened
     assert snap["money"]["data"]["committed"]["unsettled"] == (0 if opened else 2)
     hidden = 2 * (dashboard.RUN_ROWS + 1) + 1 if opened else 2 * (dashboard.RUN_ROWS + 2)
-    assert f"{hidden} test runs and 2 test purchases" in page
+    assert f"{hidden} test runs and 2 test purchases" in activity_page
 
 
 def test_standalone_routes_scope_reassigned_slots_and_redact_failed_steps(served, conn):
@@ -435,10 +436,12 @@ def test_standalone_routes_scope_reassigned_slots_and_redact_failed_steps(served
     agent_runs.step(conn, live, 1, "tool_result", '{"slot":"15","result":"RETIRED-TRUNCATED',
                     tool="get_machine_state")
     agent_runs.step(conn, live, 1, "tool_result", "SECRET-STEP-TEXT", tool="get_catalog", is_error=True)
-    page, body = (get(served + path)[2] for path in ("/", "/state.json"))
+    page, activity_page, body = (get(served + path)[2] for path in ("/", "/activity", "/state.json"))
     for marker in ("RETIRED-", "81.91", "SECRET-STEP-TEXT"):
-        assert marker not in page and marker not in body
-    assert all("OWNED-RESULT" in value and "from before the current slot assignment" in value for value in (page, body))
+        assert marker not in page and marker not in activity_page and marker not in body
+    assert "from before the current slot assignment" in page
+    assert all("OWNED-RESULT" in value and "from before the current slot assignment" in value
+               for value in (activity_page, body))
     assert "$2.55" in page and "2.55" in body
     assert dashboard.HIDDEN in body
     assert not any("RETIRED-" in label or "81.91" in label for label in re.findall(r'(?:aria-label|title)="([^"]*)"', page))
@@ -456,9 +459,10 @@ def test_failed_steps_hide_their_error_text_and_successful_steps_keep_theirs(con
     agent_runs.finish(conn, run, "skipped", detail="nothing to buy")
     for public in (False, True):
         snap = dashboard.snapshot(page_conn, MONDAY, public=public)
-        page, body = dashboard.render(snap), dashboard.to_json(snap)
-        for text in (page, body):
+        page, activity_page, body = dashboard.render(snap), dashboard.render_activity(snap), dashboard.to_json(snap)
+        for text in (page, activity_page, body):
             assert host not in text and "Sw0rdf1sh" not in text and "postgresql://" not in text
+        for text in (activity_page, body):
             assert "SUCCESSFUL-STEP-MARKER" in text
         steps = snap["runs"]["data"][0]["steps"]
         assert steps[0]["content"] == dashboard.HIDDEN and steps[0]["is_error"]
@@ -514,8 +518,8 @@ def test_live_run_and_agent_writes_show_before_opening(conn, page_conn):
         "submit_desired_state": "refused", "set_wildcard_slot": "failed",
     }
     assert snap["recent_calls"]["data"] == {"calls": 2, "writes": 2, "refused": 1, "failed": 1}
-    page = dashboard.render(snap)
-    assert "LIVE-PRE-OPENING-STEP" in page and "TEST-PRE-OPENING-STEP" not in page
+    activity_page = dashboard.render_activity(snap)
+    assert "LIVE-PRE-OPENING-STEP" in activity_page and "TEST-PRE-OPENING-STEP" not in activity_page
 
 
 def test_before_opening_only_exact_write_tools_are_kept(conn, page_conn):
@@ -552,8 +556,8 @@ def test_runs_list_what_each_plan_changed(conn, page_conn, open_ledger):
                                   {"slot": "28", "labels": ["pull"]}]
     assert (runs[b]["has_plan"], runs[b]["changes"]) == (False, [])   # a run without a plan isn't compared
     assert (runs[a]["has_plan"], runs[a]["compared"]) == (True, False)
-    page = dashboard.render(dashboard.snapshot(page_conn, MONDAY))
-    assert "28 pull" in page and "halted before submitting" in page and "first plan of this mode" in page
+    activity_page = dashboard.render_activity(dashboard.snapshot(page_conn, MONDAY))
+    assert "28 pull" in activity_page and "halted before submitting" in activity_page and "first plan of this mode" in activity_page
 
 
 def test_the_machine_shows_stock_and_sales_beside_the_plan(conn, page_conn, open_ledger):
@@ -596,19 +600,20 @@ def test_without_an_assignment_the_closet_still_counts_from_the_receipts(conn, p
     assert snap["stock"]["ok"] is True
     assert snap["stock"]["data"]["slots"] == {}
     assert snap["stock"]["data"]["closet"] == [{"product": "COKE-20OZ", "units": 4, "unit_cost": "0.80"}]
-    page = dashboard.render(snap)
-    assert "Nothing in back stock" not in page
-    assert "4 units of 1 product" in page
+    activity_page = dashboard.render_activity(snap)
+    assert "Nothing in back stock" not in activity_page
+    assert "4 units of 1 product" in activity_page
 
 
 def test_a_fresh_database_is_ok_but_explains_every_empty_panel(page_conn):
     snap = dashboard.snapshot(page_conn, MONDAY)
     assert dashboard.verdict(snap["attention"]) == "ok"   # halted, no polls: worth knowing, not wrong
     assert {a["level"] for a in snap["attention"]} == {"info"}
-    page = dashboard.render(snap)
-    for words in ("No plan yet", "No live runs yet", "No tool calls yet", "No machine polls stored yet",
-                  "None submitted yet", "Nothing in back stock"):
+    page, activity_page = dashboard.render(snap), dashboard.render_activity(snap)
+    for words in ("No plan yet", "No machine polls stored yet"):
         assert words in page, words
+    for words in ("No live runs yet", "No tool calls yet", "None submitted yet", "Nothing in back stock"):
+        assert words in activity_page, words
     assert len(drawn(page)) == 20
 
 
@@ -1289,7 +1294,7 @@ def test_every_catalog_request_shows_with_counts_and_the_places_left(conn, page_
     warns = [a["text"] for a in snap["attention"] if a["level"] == "warn"]
     assert any("Drink 00" in t and "`sending`" in t for t in warns)
     assert any("Drink 39" in t and "`unknown`" in t for t in warns)
-    page = dashboard.render(snap)
+    page = dashboard.render_activity(snap)
     assert ('40 requests: 22 pending, 14 approved, 2 rejected, <span class="warn-text">1 sending</span>, '
             '<span class="warn-text">1 unknown</span>.') in page
     assert "<b>Open: 22 of about 25</b>" in page
@@ -1309,14 +1314,14 @@ def test_at_the_cap_no_places_are_left(conn, page_conn, pending):
     catalog_request(conn, "Drink unsure", "unknown", MONDAY - timedelta(hours=2))
     snap = dashboard.snapshot(page_conn, MONDAY)
     assert (snap["catalog_counts"]["data"]["open"], snap["catalog_counts"]["data"]["left"]) == (pending, 0)
-    page = dashboard.render(snap)
+    page = dashboard.render_activity(snap)
     assert f'<b>Open: {pending} of about 25</b>' in page and '<span class="bad-text">0 places left</span>' in page
     assert "fewer if any" not in page
 
 
 def test_no_catalog_requests_still_shows_the_counts(page_conn):
     snap = dashboard.snapshot(page_conn, MONDAY)
-    page = dashboard.render(snap).split("<h3>Catalog requests</h3>", 1)[1]
+    page = dashboard.render_activity(snap).split("<h3>Catalog requests</h3>", 1)[1]
     assert "0 requests: 0 pending, 0 approved, 0 rejected." in page and "<b>Open: 0 of about 25</b>" in page
     assert "25 places left" in page and "None yet." in page
 
@@ -1517,8 +1522,9 @@ def test_nothing_is_picked_until_a_viewer_picks_and_the_side_shows_attention_and
         {"slot": "12", "fill_to": 7, "sale_price": "2.75", "reason": "sells out"}, {"slot": "14", "fill_to": 4}))
     page = dashboard.render(dashboard.snapshot(page_conn, MONDAY))
     assert '<section id="vm" class="vm" data-view="now">' in page              # no pick in the HTML
+    assert page.index('id="attention"') < page.index('id="vm"')
     side = section(page, '<div class="ops-side">', '<aside class="vm-panel"')
-    assert side.index('id="attention"') < side.index('id="plan-changes"')
+    assert 'id="plan-changes"' in side
     # Picking from a plan-change row: the whole row is the link.
     row = section(side, '<a class="chg" id="chg-12" href="?sel=12#sel-12"', "</a>")
     assert 'data-sel="12"' in row and "fill 6 to 7" in row and "sells out" in row
@@ -1630,8 +1636,9 @@ def test_the_facts_say_where_each_number_comes_from(conn, page_conn, open_ledger
 def test_without_an_assignment_attention_still_shows_beside_an_empty_machine(conn, page_conn):
     conn.execute("delete from slot_assignment")
     page = dashboard.render(dashboard.snapshot(page_conn, MONDAY))
+    attn = section(page, '<section id="attention"', "</section>")
     vm = section(page, '<section id="vm"', "</section>")
-    assert 'id="attention"' in vm and "Which selections are ours isn&#x27;t known" in vm
+    assert "Which selections are ours isn&#x27;t known" in attn
     assert '<nav class="fm"' not in vm and 'class="vm-panel"' not in vm
 
 
@@ -1663,7 +1670,7 @@ def test_the_page_says_next_restock_for_what_the_plan_does_and_friday_only_for_t
     assert "+3 at restock" in lane_html(page, "12") and "pulled at restock" in lane_html(page, "14")
     assert "<dt>Next restock</dt>" in page and "pulled at the next restock" in page
     # "Friday" is left only where it is the day: the cutoff and the order deadline, and the requests' visit type.
-    machine = page[page.index('<section id="vm"'):page.index('<section id="money"')]
+    machine = section(page, '<section id="vm"', "</section>")
     assert "Friday" not in re.sub(r"<[^>]+>", " ", machine).replace("free Friday visit", "")
     assert "Friday" not in dashboard._status_bar(snap)
 
@@ -1831,17 +1838,27 @@ def test_after_the_opening_the_spendable_cell_reads_the_ledger_and_links_its_cha
 def test_the_pricing_leaderboards_and_charts_sit_inside_the_layout(conn, page_conn, open_ledger):
     snap = dashboard.snapshot(page_conn, MONDAY)
     page = dashboard.render(snap, charts={"money": "/dashboard/money", "pnl": "/dashboard/pnl",
-                                          "spend": "/dashboard/spend"})
-    # Status bar, the machine, then Pricing right after it, then Money; leaderboards after Back stock.
-    order = [page.index(anchor) for anchor in ('<nav class="strip"', '<section id="vm"', '<section id="pricing"',
-                                               '<section id="money"', '<section id="plan"', '<section id="closet"',
-                                               '<section id="leaderboards"', "<footer>")]
+                                          "spend": "/dashboard/spend", "overview": "/dashboard",
+                                          "activity": "/dashboard/activity"})
+    # Status bar, Needs attention, Money & Weekly report card, In the machine, The plan, Pricing, Leaderboards.
+    order = [page.index(anchor) for anchor in ('<nav class="strip"', '<section id="attention"',
+                                               '<section id="money"', '<section id="report-card"',
+                                               '<section id="vm"', '<section id="plan"',
+                                               '<section id="pricing"', '<section id="leaderboards"', "<footer>")]
     assert order == sorted(order)
     head = page.split("</header>")[0]
     assert '<a class="chartlink" href="/dashboard/money">Money chart</a>' in head
     assert ('<p class="charts">Charts: <a href="/dashboard/money">Money by day</a> &middot; '
             '<a href="/dashboard/pnl">Weekly P&amp;L</a></p>') in page
-    assert '<a href="/dashboard/spend">Development spend by week</a>' in page.split('<section id="vm"')[0]
+    assert '<a href="/dashboard/spend">Development spend by week</a>' in page.split('<section id="attention"')[0]
+    # Moved sections sit on the Activity & audit page in order.
+    act = dashboard.render_activity(snap, charts={"money": "/dashboard/money", "pnl": "/dashboard/pnl",
+                                                  "spend": "/dashboard/spend", "overview": "/dashboard",
+                                                  "activity": "/dashboard/activity"})
+    act_order = [act.index(anchor) for anchor in ('<section id="runs"', '<section id="calls"',
+                                                  '<section id="requests"', '<section id="incidents"',
+                                                  '<section id="closet"', "<footer>")]
+    assert act_order == sorted(act_order)
 
 
 def test_lane_products_skips_a_product_that_is_not_text():
@@ -1906,7 +1923,7 @@ def test_a_failed_run_shows_the_banner_without_its_error_text(conn, page_conn, o
     snap = dashboard.snapshot(page_conn, MONDAY)
     [alert] = snap["alerts"]
     assert alert["kind"] == "run_failed"
-    assert alert["text"] == f"Run #{run} failed. See Runs below."
+    assert alert["text"] == f"Run #{run} failed. See Runs on the Activity & audit page."
     page = dashboard.render(snap)
     assert SECRET not in page and SECRET not in dashboard.to_json(snap)
     assert "Agent run failed" in page
@@ -1975,7 +1992,7 @@ def test_a_retry_still_running_keeps_the_last_failure_banner(conn, page_conn, op
                  (MONDAY - timedelta(hours=1), retry))
     snap = dashboard.snapshot(page_conn, MONDAY)
     [alert] = [a for a in snap["alerts"] if a["kind"] == "run_failed"]
-    assert alert["text"] == f"Run #{failed} failed. See Runs below."
+    assert alert["text"] == f"Run #{failed} failed. See Runs on the Activity & audit page."
     # The retry finishing successfully clears it.
     agent_runs.finish(conn, retry, "submitted")
     assert not [a for a in dashboard.snapshot(page_conn, MONDAY)["alerts"] if a["kind"] == "run_failed"]
@@ -2116,7 +2133,7 @@ def test_after_the_opening_runs_before_it_are_hidden_whatever_their_mode(conn, p
     assert "No live run yet" in agent and "first live run" in agent and "Thu 3 Dec, 12:00 PM ET" in agent
     assert "dry run" in agent and "Wed 2 Dec, 2:00 PM ET" in agent
     assert f"run #{early}" not in agent
-    assert "2 test runs and 0 test purchases from before the opening" in dashboard.render(snap)
+    assert "2 test runs and 0 test purchases from before the opening" in dashboard.render_activity(snap)
 
     # The worker's own next time is the same rehearsal: the page still names the first live run.
     wed = datetime(2026, 12, 2, 19, tzinfo=timezone.utc)
@@ -2172,8 +2189,8 @@ def test_a_locked_development_spend_table_costs_only_its_section(conn, page_conn
         locker.execute("lock table development_spend in access exclusive mode")
         snap = dashboard.snapshot(page_conn, MONDAY)
     assert not snap["development_spend"]["ok"] and snap["runs"]["ok"] and snap["money"]["ok"]
-    page = dashboard.render(snap)
-    assert "Development spend isn't available" in page and '<section id="money">' in page
+    page, activity_page = dashboard.render(snap), dashboard.render_activity(snap)
+    assert '<section id="money">' in page and "Development spend isn't available" in activity_page
 
 
 def test_before_the_opening_the_agent_cell_still_says_no_run_recorded(conn, page_conn):

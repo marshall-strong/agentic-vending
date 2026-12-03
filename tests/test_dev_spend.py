@@ -420,7 +420,8 @@ def test_development_spend_stays_visible_after_the_opening_apart_from_the_600(co
     assert data["opened"] is True and data["to_opening"] == "$0.40" and data["after_opening"] == "$0.15"
     assert data["total"] == "$0.55"                                 # a rehearsal after the opening is development too
     page = dashboard.render(snap, charts={"spend": "/dashboard/spend"})
-    dev = page.split('<section id="dev-spend">', 1)[1].split("</section>", 1)[0]
+    activity_page = dashboard.render_activity(snap, charts={"spend": "/dashboard/spend"})
+    dev = activity_page.split('<section id="dev-spend">', 1)[1].split("</section>", 1)[0]
     assert "Development spend" in dev and "not from the $600" in dev and "$0.55</b> of the $85.00" in dev
     assert "To the ledger's opening: $0.40" in dev and "since the opening (rehearsals, re-prices): $0.15" in dev
     assert '<a href="/dashboard/spend">' in dev

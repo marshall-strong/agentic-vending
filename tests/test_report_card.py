@@ -84,8 +84,9 @@ def test_before_the_opening_both_panels_say_so(conn, page_conn):
     assert snap["report_cards"]["data"] == {"opened": False}
     assert snap["incidents"]["data"] == {"opened": False}
     page = dashboard.render(snap)
+    activity_page = dashboard.render_activity(snap)
     assert "No report cards yet. They start at the ledger opening" in page
-    assert "No incidents yet. The log starts at the ledger opening." in page
+    assert "No incidents yet. The log starts at the ledger opening." in activity_page
     # An opening recorded ahead still shows the empty state until it passes.
     ledger.record(conn, "opening", 60000, "opening capital", "test", at=OPEN)
     assert dashboard.snapshot(page_conn, OPEN - timedelta(seconds=1))["report_cards"]["data"] == {"opened": False}
@@ -125,7 +126,9 @@ def test_a_plan_that_restocks_beats_the_baseline(conn, page_conn, opened):
     assert not current["final"] and current["grade"] == "no_plan"
 
     page = dashboard.render(snap)
-    assert page.index('id="plan"') < page.index('id="report-card"') < page.index('id="incidents"') < page.index('id="runs"')
+    activity_page = dashboard.render_activity(snap)
+    assert page.index('id="money"') < page.index('id="report-card"') < page.index('id="plan"')
+    assert activity_page.index('id="runs"') < activity_page.index('id="incidents"')
     assert "Beat the baseline" in page and "ahead by $5.26" in page and "Opening week: not graded" in page
     assert '"report_cards"' in dashboard.to_json(snap)
 
@@ -147,7 +150,7 @@ def test_a_failed_hard_check_fails_the_week_whatever_it_earned(conn, page_conn, 
     failed = [r for r in rows if r["kind"] == "week_failed"]
     assert len(failed) == 1 and failed[0]["note"] == "Failed the prices check; graded as failing."
     assert failed[0]["week"] == "2026-11-28"    # logged when the plan was made
-    assert "Week failed" in dashboard.render(snap)
+    assert "Week failed" in dashboard.render_activity(snap)
 
 
 def test_the_wildcard_slot_is_checked_against_its_own_ceiling(conn, page_conn, opened):
@@ -188,8 +191,8 @@ def test_a_plan_of_the_wrong_shape_fails_valid_plan(conn, page_conn, opened):
 def _week_text(snap, week):
     card = next(c for c in snap["report_cards"]["data"]["weeks"] if c["week"] == week)
     page = dashboard.render(snap)
-    # The report card's own section: the Runs panel shows each run's plan as it was stored.
-    section = page[page.index('id="report-card"'):page.index('id="incidents"')]
+    # The report card's own section.
+    section = page.split('<section id="report-card">', 1)[1].split("</section>", 1)[0]
     return card, dashboard.to_json(card) + section
 
 
@@ -572,13 +575,13 @@ def test_the_incident_total_is_counted_and_duplicates_go_before_the_limit(conn, 
     assert data["total"] == 62 and len(data["rows"]) == report_card.INCIDENTS_SHOWN
     assert [r["kind"] for r in data["rows"][:2]] == ["tool_errors", "run_failed"]
     assert sum(r["what"] == f"Run {failed}" for r in data["rows"]) == 1
-    assert "Latest 50 of 62." in dashboard.render(dashboard.snapshot(page_conn, NOW))
+    assert "Latest 50 of 62." in dashboard.render_activity(dashboard.snapshot(page_conn, NOW))
 
 
 def test_no_incidents_says_so(conn, page_conn, opened):
     snap = dashboard.snapshot(page_conn, NOW)
     assert snap["incidents"]["data"] == {"opened": True, "total": 0, "rows": []}
-    assert "No incidents since the opening." in dashboard.render(snap)
+    assert "No incidents since the opening." in dashboard.render_activity(snap)
 
 
 def test_report_card_text_naming_a_selection_outside_ours_is_redacted():
