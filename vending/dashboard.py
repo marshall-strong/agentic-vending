@@ -3636,7 +3636,7 @@ SCRIPT = """(function () {
       var fresh = doc.querySelector('main'), main = document.querySelector('main');
       if (!fresh || !main) throw new Error('no page');
       if (doc.title) document.title = doc.title;   // the verdict in the tab follows the page
-      var state = {};
+      var state = {}, drawn = served(doc);
       main.querySelectorAll('details[data-key]').forEach(function (d) {
         state[d.getAttribute('data-key')] = d.open;
       });
@@ -3647,8 +3647,11 @@ SCRIPT = """(function () {
       main.innerHTML = fresh.innerHTML;
       Object.keys(state).forEach(function (k) {
         var d = main.querySelector('details[data-key="' + CSS.escape(k) + '"]');
-        if (d) d.open = state[k];
+        // A fold the page used to draw closed and now draws open has a new problem in it: show it,
+        // even if the viewer had closed it. Otherwise the viewer's choice stays.
+        if (d && !(drawn[k] && drawnBefore[k] === false)) d.open = state[k];
       });
+      drawnBefore = drawn;
       failed = false; lastOk = Date.now(); filter(); times();
       panel = document.querySelector('.vm-panel'); side = document.querySelector('.ops-side');
       if (panel) panel.scrollTop = scrolled[0];
@@ -3657,6 +3660,15 @@ SCRIPT = """(function () {
       if (again) again.focus({preventScroll: true});
     }).catch(function () { failed = true; times(); });
   }
+  // Which folds the server drew open, by key: read before any click, then from each refreshed page.
+  function served(root) {
+    var out = {};
+    root.querySelectorAll('main details[data-key]').forEach(function (d) {
+      out[d.getAttribute('data-key')] = d.hasAttribute('open');
+    });
+    return out;
+  }
+  var drawnBefore = served(document);
   filter(); times();
   // The browser scrolls to a #target after this runs: on a wide screen show the machine from its top
   // instead of wherever the facts happen to sit. Not in the one-column tablet layout: there the pick

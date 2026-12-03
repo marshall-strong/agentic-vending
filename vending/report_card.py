@@ -956,4 +956,16 @@ STYLE = """
 .incidents td:first-child { white-space:nowrap }
 .incidents td small { display:block; color:var(--muted) }
 .incidents td:last-child { overflow-wrap:anywhere; min-width:14em }
+/* Phones: each incident is a small card (when, then the kind and the place, then the note), so nothing
+   scrolls sideways and a tool name like fill.submit stays on one line. */
+@media (max-width:640px) {
+  .incidents thead { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0) }
+  .incidents, .incidents tbody { display:block }
+  .incidents tr { display:flex; flex-wrap:wrap; align-items:center; gap:4px 8px; padding:8px 0;
+                  border-bottom:1px solid var(--line) }
+  .incidents td { display:block; padding:0; border:0 }
+  .incidents td:first-child { flex:1 0 100% }
+  .incidents td:last-child { flex:1 0 100%; min-width:0; color:var(--muted) }
+  .incidents td:last-child:empty { display:none }
+}
 """
