@@ -241,9 +241,8 @@ def build(as_of: datetime, latest: Counters, start: datetime | None, window_sold
 
 
 def _newer_count(looked: dict | None, count: stock.SlotCount | None) -> dict | None:
-    """The person's count, unless the receipts know the slot and moved it since (the dashboard's rule), or more
-    has sold since it than it found (`outdated`: restocked since, or cans it missed), so it says nothing about now."""
-    if looked is None or looked.get("outdated"):
+    """The person's count, unless the receipts know the slot and moved it since (the dashboard's rule)."""
+    if looked is None:
         return None
     moved = (count.last_moved or count.since) if count else None
     return looked if moved is None or looked["counted_at"] > moved else None
